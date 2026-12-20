@@ -29,6 +29,8 @@ typedef struct {
     lv_obj_t *preview;
     lv_obj_t *tabs[5];
     int page;
+    char confirm_label[8];
+    char cancel_label[8];
     bool license_open;
     lv_obj_t *license_back;
 } SettingsUi;

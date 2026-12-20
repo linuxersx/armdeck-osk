@@ -156,6 +156,31 @@ static void create_settings_flag(void)
     atexit(remove_settings_flag);
 }
 
+static void load_taiji_pad_swaps(bool *ab, bool *xy, bool *ps)
+{
+    *ab = *xy = *ps = false;
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    const char *home = getenv("HOME");
+    char path[700];
+    if (xdg && *xdg) snprintf(path, sizeof(path), "%s/taiji/config.ini", xdg);
+    else if (home && *home) snprintf(path, sizeof(path), "%s/.config/taiji/config.ini", home);
+    else return;
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[256];
+    int vab = 0, vxy = 0, vps = 0;
+    while (fgets(line, sizeof(line), f)) {
+        int v = 0;
+        if (sscanf(line, "swap_ab=%d", &v) == 1) vab = v;
+        else if (sscanf(line, "swap_xy=%d", &v) == 1) vxy = v;
+        else if (sscanf(line, "swap_ps=%d", &v) == 1) vps = v;
+    }
+    fclose(f);
+    *ab = vab != 0;
+    *xy = vxy != 0;
+    *ps = vps != 0;
+}
+
 static lv_font_t *load_font(const void *data, size_t size, int px)
 {
     if (!data || !size) return NULL;
@@ -192,6 +217,20 @@ int main(int argc, char **argv)
     if (!backend_init(&backend, 1280, 720, on_input, NULL)) {
         fprintf(stderr, "armdeck-osk-settings: SDL init failed\n");
         return 1;
+    }
+    {
+        bool ab = false, xy = false, ps = false;
+        load_taiji_pad_swaps(&ab, &xy, &ps);
+        backend_configure_gamepad(ab, xy, false,
+                                  SDL_CONTROLLER_BUTTON_A,
+                                  SDL_CONTROLLER_BUTTON_B,
+                                  SDL_CONTROLLER_BUTTON_X,
+                                  SDL_CONTROLLER_BUTTON_Y);
+        backend_set_swap_ps(ps);
+        snprintf(g_ui.confirm_label, sizeof(g_ui.confirm_label), "%s",
+                 backend_button_confirm_label(&backend));
+        snprintf(g_ui.cancel_label, sizeof(g_ui.cancel_label), "%s",
+                 backend_button_cancel_label(&backend));
     }
     backend_set_title(&backend, "ArmDeck 输入法设置");
     if (!getenv("ARMDECK_OSK_SETTINGS_WINDOWED")) {

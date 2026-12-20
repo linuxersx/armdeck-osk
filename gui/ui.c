@@ -79,6 +79,26 @@ static void ctx_free(lv_event_t *e)
     free(lv_event_get_user_data(e));
 }
 
+static void style_scrollbar(lv_obj_t *obj, SettingsUi *ui)
+{
+    if (!obj) return;
+    lv_obj_set_scrollbar_mode(obj, LV_SCROLLBAR_MODE_AUTO);
+    lv_obj_set_style_width(obj, 5, LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_color(obj, c(ui->palette.accent), LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_opa(obj, 200, LV_PART_SCROLLBAR);
+    lv_obj_set_style_radius(obj, LV_RADIUS_CIRCLE, LV_PART_SCROLLBAR);
+    lv_obj_set_style_border_width(obj, 0, LV_PART_SCROLLBAR);
+    lv_obj_set_style_shadow_width(obj, 2, LV_PART_SCROLLBAR);
+    lv_obj_set_style_shadow_color(obj, c(ui->palette.light ? 0x334155 : ui->palette.accent),
+                                  LV_PART_SCROLLBAR);
+    lv_obj_set_style_shadow_opa(obj, ui->palette.light ? 70 : 90, LV_PART_SCROLLBAR);
+    lv_obj_set_style_shadow_offset_x(obj, 0, LV_PART_SCROLLBAR);
+    lv_obj_set_style_shadow_offset_y(obj, 1, LV_PART_SCROLLBAR);
+    lv_obj_set_style_pad_right(obj, 4, LV_PART_SCROLLBAR);
+    lv_obj_set_style_pad_top(obj, 6, LV_PART_SCROLLBAR);
+    lv_obj_set_style_pad_bottom(obj, 6, LV_PART_SCROLLBAR);
+}
+
 static void style_focus(lv_obj_t *obj, SettingsUi *ui, int accent)
 {
     lv_obj_set_style_border_color(obj, c(ui->palette.border_focus),
@@ -838,6 +858,7 @@ static void build_shell(SettingsUi *ui)
     lv_obj_set_style_pad_all(content_wrap, 18, 0);
     lv_obj_add_flag(content_wrap, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_scroll_dir(content_wrap, LV_DIR_VER);
+    style_scrollbar(content_wrap, ui);
     lv_obj_set_flex_flow(content_wrap, LV_FLEX_FLOW_COLUMN);
     ui->content = lv_obj_create(content_wrap);
     lv_obj_set_width(ui->content, lv_pct(100));
@@ -864,10 +885,18 @@ static void build_shell(SettingsUi *ui)
     }
     ui->building_content = false;
 
+    if (!ui->confirm_label[0]) snprintf(ui->confirm_label, sizeof(ui->confirm_label), "%s", "A");
+    if (!ui->cancel_label[0]) snprintf(ui->cancel_label, sizeof(ui->cancel_label), "%s", "B");
     lv_obj_t *footer = lv_label_create(scr);
-    lv_label_set_text(footer, ui->license_open ?
-        "方向键 滚动   |   A/Enter 返回   |   B/Esc 返回" :
-        "方向键 选择   |   A/Enter 确认   |   B/Esc 返回   |   配置实时生效");
+    char foot[192];
+    if (ui->license_open)
+        snprintf(foot, sizeof(foot), "方向键 滚动   |   %s/Enter 返回   |   %s/Esc 返回",
+                 ui->confirm_label, ui->cancel_label);
+    else
+        snprintf(foot, sizeof(foot),
+                 "方向键 选择   |   %s/Enter 确认   |   %s/Esc 返回   |   配置实时生效",
+                 ui->confirm_label, ui->cancel_label);
+    lv_label_set_text(footer, foot);
     lv_obj_set_style_text_font(footer, font_sm(ui), 0);
     lv_obj_set_style_text_color(footer, c(ui->palette.text3), 0);
 

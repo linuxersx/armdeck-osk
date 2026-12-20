@@ -83,12 +83,12 @@ static const char *pad_hint(int family, int action)
         if (action == OSK_KEY_SPACE) return "X";
         if (action == OSK_KEY_ENTER) return "ZR";
     } else if (family == 2) { /* Xbox */
-        if (action == OSK_KEY_HIDE) return "A";
+        if (action == OSK_KEY_HIDE) return "B";
         if (action == OSK_KEY_BACKSPACE) return "X";
         if (action == OSK_KEY_SPACE) return "Y";
         if (action == OSK_KEY_ENTER) return "RT";
     } else if (family == 3) { /* PlayStation */
-        if (action == OSK_KEY_HIDE) return "\u00d7";
+        if (action == OSK_KEY_HIDE) return "\u25cb";
         if (action == OSK_KEY_BACKSPACE) return "\u25a1";
         if (action == OSK_KEY_SPACE) return "\u25b3";
         if (action == OSK_KEY_ENTER) return "R2";
@@ -135,6 +135,38 @@ void osk_layout(Osk *osk, int width, int height)
     int margin = osk->margin > 0 ? osk->margin : 8;
     int gap = osk->gap >= 0 ? osk->gap : 4;
     if (margin * 2 + gap * 9 + 12 * 10 > width) { margin = 4; gap = 2; }
+
+    if (osk->numeric) {
+        int row_h = (height - margin * 2 - gap * 3) / 4;
+        if (row_h < 18) row_h = 18;
+        int avail = width - margin * 2;
+        int want = height * 5 / 4;
+        int used_w = avail < want ? avail : want;
+        int unit = (used_w - gap * 3) / 4;
+        if (unit < 18) unit = 18;
+        used_w = unit * 4 + gap * 3;
+        int left = (width - used_w) / 2;
+        if (left < margin) left = margin;
+        int y = margin;
+        int u = unit, g = gap, h = row_h;
+        add_text_row(osk, left, y, u, g, h, "123");
+        add_key(osk, left + 3 * (u + g), y, u, h,
+                "\u9000\u683c", "", OSK_KEY_BACKSPACE);
+        y += h + g;
+        add_text_row(osk, left, y, u, g, h, "456");
+        add_key(osk, left + 3 * (u + g), y, u, h,
+                "\u6e05\u7a7a", "", OSK_KEY_CLEAR);
+        y += h + g;
+        add_text_row(osk, left, y, u, g, h, "789");
+        add_key(osk, left + 3 * (u + g), y, u, h,
+                "\u53d6\u6d88", "", OSK_KEY_HIDE);
+        y += h + g;
+        add_key(osk, left, y, 2 * u + g, h, "0", "0", OSK_KEY_TEXT);
+        add_key(osk, left + 2 * (u + g), y, 2 * u + g, h,
+                "\u786e\u5b9a", "", OSK_KEY_ENTER);
+        return;
+    }
+
     int candidate_h = osk->show_candidates
                           ? (osk->candidate_height > 0 ? osk->candidate_height : 42)
                           : 0;
@@ -306,13 +338,13 @@ void osk_draw(Osk *osk, cairo_t *cr)
     double scale = osk->font_scale > 0 ? osk->font_scale / 100.0 : 1.0;
     int margin = osk->margin > 0 ? osk->margin : 8;
     double radius = osk->radius > 0 ? osk->radius : 8;
-    int top = osk->show_candidates
+    int top = (!osk->numeric && osk->show_candidates)
                   ? (osk->candidate_height > 0 ? osk->candidate_height : 42)
                   : 0;
     set_rgba(cr, osk->theme.bg, 1.0);
     cairo_rectangle(cr, 0, top, osk->width, osk->height - top);
     cairo_fill(cr);
-    if (osk->lang == 1 && osk->show_candidates && osk->layer == 0) {
+    if (!osk->numeric && osk->lang == 1 && osk->show_candidates && osk->layer == 0) {
         int bar_y = margin;
         int bar_h = (osk->candidate_height > 0 ? osk->candidate_height : 42) - 8;
         if (bar_h < 26) bar_h = 26;
@@ -364,12 +396,22 @@ void osk_draw(Osk *osk, cairo_t *cr)
         bool pressed = i == osk->pressed;
         double r = radius;
         rounded_rect(cr, k->x, k->y, k->w, k->h, r);
-        set_rgba(cr, pressed ? osk->theme.accent
-                             : (focused ? osk->theme.elevated : osk->theme.card), 1.0);
+        if (pressed) {
+            set_rgba(cr, osk->theme.accent, 1.0);
+        } else if (focused && !osk->numeric) {
+            set_rgba(cr, osk->theme.elevated, 1.0);
+        } else {
+            set_rgba(cr, osk->theme.card, 1.0);
+        }
         cairo_fill(cr);
+        if (focused && osk->numeric && !pressed) {
+            rounded_rect(cr, k->x, k->y, k->w, k->h, r);
+            set_rgba(cr, osk->theme.accent, 0.32);
+            cairo_fill(cr);
+        }
         if (focused) {
             rounded_rect(cr, k->x + 1.0, k->y + 1.0, k->w - 2.0, k->h - 2.0, r - 1);
-            set_rgba(cr, focus_color(i), 1.0);
+            set_rgba(cr, osk->numeric ? osk->theme.accent : focus_color(i), 1.0);
             cairo_set_line_width(cr, 2.0);
             cairo_stroke(cr);
         }

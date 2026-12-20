@@ -38,6 +38,8 @@ endfunction()
 
 generate_protocol("${PROTO_DIR}/wlr-layer-shell-unstable-v1.xml" "wlr-layer-shell-unstable-v1")
 generate_protocol("/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml" "xdg-shell")
+generate_protocol("/usr/share/wayland-protocols/stable/viewporter/viewporter.xml" "viewporter")
+generate_protocol("/usr/share/wayland-protocols/staging/fractional-scale/fractional-scale-v1.xml" "fractional-scale-v1")
 set(INPUT_METHOD_XML "${PROTO_DIR}/input-method-unstable-v2.xml")
 if(EXISTS "${INPUT_METHOD_XML}")
   generate_protocol("${INPUT_METHOD_XML}" "input-method-unstable-v2")
@@ -55,6 +57,8 @@ add_executable(armdeck-osk
   src/theme.c
   "${GEN_DIR}/wlr-layer-shell-unstable-v1-protocol.c"
   "${GEN_DIR}/xdg-shell-protocol.c"
+  "${GEN_DIR}/viewporter-protocol.c"
+  "${GEN_DIR}/fractional-scale-v1-protocol.c"
   "${IM_SRC}"
 )
 

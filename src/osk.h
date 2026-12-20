@@ -21,6 +21,7 @@ enum {
     OSK_KEY_LANG,
     OSK_KEY_SYMBOLS,
     OSK_KEY_HIDE,
+    OSK_KEY_CLEAR,
 };
 
 typedef struct {
@@ -44,6 +45,7 @@ typedef struct {
     bool shift;
     int lang; /* 0 = EN, 1 = 中文 */
     int layer; /* 0 = letters, 1 = symbols */
+    int numeric; /* 1 = numeric keypad layout */
     char preedit[OSK_MAX_TEXT];
     OskCandidate candidates[OSK_MAX_CANDIDATES];
     int candidate_count;

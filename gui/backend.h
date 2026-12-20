@@ -78,6 +78,9 @@ void backend_configure_gamepad(bool swap_ab, bool swap_xy, bool custom,
                                int confirm_btn, int cancel_btn,
                                int menu1_btn, int menu2_btn);
 void backend_set_capture(bool enabled);
+void backend_set_swap_ps(bool on);
+const char *backend_button_confirm_label(Backend *b);
+const char *backend_button_cancel_label(Backend *b);
 int backend_take_captured_button(void);
 const char *backend_controller_name(Backend *b);
 int backend_controller_battery(Backend *b); /* 0..100, -1 unknown */

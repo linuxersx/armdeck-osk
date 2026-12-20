@@ -24,6 +24,8 @@
 
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 #include "input-method-unstable-v2-client-protocol.h"
+#include "viewporter-client-protocol.h"
+#include "fractional-scale-v1-client-protocol.h"
 
 typedef struct {
     struct wl_display *display;
@@ -36,10 +38,20 @@ typedef struct {
     struct wl_output *output;
     int output_w;
     int output_h;
+    int output_transform;
     int refresh_hz;
     struct zwlr_layer_shell_v1 *layer_shell;
     struct zwlr_layer_surface_v1 *layer_surface;
+    struct wp_viewporter *viewporter;
+    struct wp_fractional_scale_manager_v1 *fractional_scale_mgr;
     struct wl_surface *surface;
+    struct wp_viewport *viewport;
+    struct wp_fractional_scale_v1 *fractional_scale;
+    /* Compositor output scale for the surface.  The keyboard keeps its own
+     * physical layout: width/height are design pixels (as at scale 1.0),
+     * while the layer surface and viewport use logical pixels = design/scale. */
+    double view_scale;
+    int logical_width, logical_height;
     struct wl_buffer *buffers[2];
     void *shm_data[2];
     size_t shm_size[2];
@@ -61,6 +73,7 @@ typedef struct {
     struct zwp_input_method_v2 *im;
     bool im_active;
     uint32_t im_serial;
+    uint32_t im_purpose;
     uint32_t im_cursor;
     uint32_t im_anchor;
     bool im_has_surrounding;
@@ -106,6 +119,18 @@ static void create_buffer(OskApp *app);
 static void show_keyboard(OskApp *app);
 static void hide_keyboard(OskApp *app);
 
+static double osk_view_scale(OskApp *app)
+{
+    double s = app->view_scale;
+    if (!(s >= 0.5 && s <= 4.0)) s = 1.0;
+    return s;
+}
+
+static int fixed_to_design(OskApp *app, wl_fixed_t v)
+{
+    return (int)lround(wl_fixed_to_double(v) * osk_view_scale(app));
+}
+
 static char g_pid_path[700];
 static void osk_runtime_path(const char *suffix, char *out, size_t n);
 
@@ -122,19 +147,29 @@ static void mark_hidden_on_exit(void)
     if (fd >= 0) { (void)write(fd, "0\n", 2); close(fd); }
 }
 
+static void ensure_wayland_display(void)
+{
+    const char *wd = getenv("WAYLAND_DISPLAY");
+    if (wd && *wd) return;
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    if (!rt || !*rt) return;
+    for (int i = 0; i < 8; i++) {
+        char p[700];
+        snprintf(p, sizeof(p), "%s/wayland-%d", rt, i);
+        if (access(p, F_OK) == 0) {
+            setenv("WAYLAND_DISPLAY", strrchr(p, '/') + 1, 1);
+            return;
+        }
+    }
+}
+
 static void osk_runtime_path(const char *suffix, char *out, size_t n)
 {
     const char *runtime = getenv("XDG_RUNTIME_DIR");
-    const char *sid = getenv("XDG_SESSION_ID");
     const char *wd = getenv("WAYLAND_DISPLAY");
     char safe[96] = "default";
     if (wd && *wd) {
         size_t j = 0;
-        if (sid && *sid) {
-            for (const char *p = sid; *p && j + 1 < sizeof(safe); p++)
-                safe[j++] = (*p == '/' || *p == ' ') ? '_' : *p;
-            if (j + 1 < sizeof(safe)) safe[j++] = '-';
-        }
         for (const char *p = wd; *p && j + 1 < sizeof(safe); p++)
             safe[j++] = (*p == '/' || *p == ' ') ? '_' : *p;
         safe[j] = 0;
@@ -172,6 +207,13 @@ static void send_clients(OskApp *app, const char *line)
         ssize_t n = send(fd, line, len, MSG_NOSIGNAL);
         if (n != (ssize_t)len) client_remove(app, i);
     }
+}
+
+static bool purpose_numeric(uint32_t purpose)
+{
+    /* text-input-v3 content purpose: digits, number, phone, date, time, datetime */
+    return purpose == 2 || purpose == 3 || purpose == 4 ||
+           purpose == 9 || purpose == 10 || purpose == 11;
 }
 
 static bool im_commit_text(OskApp *app, const char *text)
@@ -296,6 +338,10 @@ static void activate_key(OskApp *app, int index)
     char text[2] = {0};
     switch (k->action) {
         case OSK_KEY_TEXT:
+            if (app->osk.numeric) {
+                commit_text(app, k->text);
+                break;
+            }
             if (app->osk.layer == 1) {
                 commit_text(app, k->text);
                 break;
@@ -325,6 +371,10 @@ static void activate_key(OskApp *app, int index)
             }
             break;
         case OSK_KEY_BACKSPACE:
+            if (app->osk.numeric) {
+                if (!im_delete_backspace(app)) send_clients(app, "BACKSPACE\n");
+                break;
+            }
             if (app->osk.layer == 1) {
                 if (!im_delete_backspace(app)) send_clients(app, "BACKSPACE\n");
                 break;
@@ -345,6 +395,10 @@ static void activate_key(OskApp *app, int index)
             osk_layout(&app->osk, app->width, app->height);
             break;
         case OSK_KEY_ENTER:
+            if (app->osk.numeric) {
+                if (!im_commit_text(app, "\n")) send_clients(app, "ENTER\n");
+                break;
+            }
             if (app->osk.layer == 1) {
                 if (!im_commit_text(app, "\n")) send_clients(app, "ENTER\n");
                 break;
@@ -379,6 +433,19 @@ static void activate_key(OskApp *app, int index)
             send_clients(app, "CANCEL\n");
             hide_keyboard(app);
             return;
+        case OSK_KEY_CLEAR:
+            if (app->im && app->im_active && app->im_has_surrounding) {
+                size_t len = strlen(app->im_surrounding);
+                size_t n = app->im_cursor;
+                if (n > len) n = len;
+                if (n > 0)
+                    zwp_input_method_v2_delete_surrounding_text(app->im,
+                                                                (uint32_t)n, 0);
+                zwp_input_method_v2_commit(app->im, app->im_serial);
+            } else {
+                send_clients(app, "CLEAR\n");
+            }
+            break;
     }
     redraw(app);
 }
@@ -462,6 +529,21 @@ static void handle_command(OskApp *app, const char *cmd)
         activate_key(app, i);
         return;
     }
+    else if (!strcmp(cmd, "numeric") || !strcmp(cmd, "alpha")) {
+        int numeric = !strcmp(cmd, "numeric") ? 1 : 0;
+        if (app->osk.numeric != numeric) {
+            app->osk.numeric = numeric;
+            if (numeric) {
+                app->osk.preedit[0] = 0;
+                app->osk.candidate_count = 0;
+                app->osk.candidate_mode = false;
+                app->osk.layer = 0;
+            }
+            if (app->width > 0) osk_layout(&app->osk, app->width, app->height);
+            app->osk.focus = 0;
+            apply_input_region(app);
+        }
+    }
     else if (!strcmp(cmd, "lang")) {
         toggle_language(app);
     }
@@ -527,10 +609,11 @@ static void output_geometry(void *data, struct wl_output *output, int32_t x, int
                             int32_t pw, int32_t ph, int32_t subpixel,
                             const char *make, const char *model, int32_t transform)
 {
-    (void)output; (void)x; (void)y; (void)subpixel; (void)make; (void)model; (void)transform;
+    (void)output; (void)x; (void)y; (void)subpixel; (void)make; (void)model;
     OskApp *app = data;
     app->output_w = pw;
     app->output_h = ph;
+    app->output_transform = transform;
 }
 
 static void output_mode(void *data, struct wl_output *output, uint32_t flags,
@@ -559,11 +642,19 @@ static void layer_configure(void *data, struct zwlr_layer_surface_v1 *surface,
     OskApp *app = data;
     if (surface != app->layer_surface) return;
     zwlr_layer_surface_v1_ack_configure(surface, serial);
-    app->width = (int)width;
-    app->height = (int)height;
+    double s = osk_view_scale(app);
+    app->logical_width = (int)width;
+    app->logical_height = (int)height;
+    app->width = (int)lround((double)width * s);
+    app->height = (int)lround((double)height * s);
+    if (app->width < 1) app->width = 1;
+    if (app->height < 1) app->height = 1;
     app->configured = true;
     osk_layout(&app->osk, app->width, app->height);
     apply_input_region(app);
+    if (app->viewport && app->logical_width > 0 && app->logical_height > 0)
+        wp_viewport_set_destination(app->viewport, app->logical_width,
+                                    app->logical_height);
     if (app->visible) {
         if (app->anim_pending) {
             app->anim_pending = false;
@@ -599,11 +690,21 @@ static int cfg_clamp(int v, int lo, int hi)
     return v;
 }
 
-static void surface_geometry(OskApp *app, int *w, int *h, uint32_t *anchor,
-                             int *mx, int *my)
+static void surface_geometry_design(OskApp *app, int *w, int *h,
+                                    uint32_t *anchor, int *mx, int *my)
 {
     int ow = app->output_w > 0 ? app->output_w : 1280;
     int oh = app->output_h > 0 ? app->output_h : 720;
+    /* wl_output reports the untransformed panel mode.  With a rotated output
+     * (90/270) the compositor's logical surface is the other way round. */
+    int tr = app->output_transform;
+    if (tr == WL_OUTPUT_TRANSFORM_90 || tr == WL_OUTPUT_TRANSFORM_270 ||
+        tr == WL_OUTPUT_TRANSFORM_FLIPPED_90 ||
+        tr == WL_OUTPUT_TRANSFORM_FLIPPED_270) {
+        int tmp = ow;
+        ow = oh;
+        oh = tmp;
+    }
     if (g_cfg.mode == OSK_MODE_FLOATING) {
         int fw = cfg_clamp(g_cfg.float_w, 30, 100);
         int fh = cfg_clamp(g_cfg.float_h, 20, 70);
@@ -619,7 +720,7 @@ static void surface_geometry(OskApp *app, int *w, int *h, uint32_t *anchor,
         *my = oh * fy / 100;
     } else {
         int pct = cfg_clamp(g_cfg.height_pct, 25, 65);
-        *w = 0;
+        *w = ow;
         *h = oh * pct / 100;
         if (*h < 120) *h = 120;
         *anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
@@ -638,6 +739,24 @@ static void surface_geometry(OskApp *app, int *w, int *h, uint32_t *anchor,
             if (*my < 0) *my = 0;
         }
     }
+}
+
+/* Layer-shell sizes and margins use logical output coordinates.  The keyboard
+ * keeps its design size in physical pixels (cancel the compositor's output
+ * scale for third-party apps), so divide by the surface scale here. */
+static void surface_geometry(OskApp *app, int *w, int *h, uint32_t *anchor,
+                             int *mx, int *my)
+{
+    int dw = 0, dh = 0, dmx = 0, dmy = 0;
+    surface_geometry_design(app, &dw, &dh, anchor, &dmx, &dmy);
+    double s = osk_view_scale(app);
+    bool fill_w = (*anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT) &&
+                  (*anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+    *w = fill_w ? 0 : (int)lround((double)dw / s);
+    *h = (int)lround((double)dh / s);
+    if (*h < 1) *h = 1;
+    *mx = (int)lround((double)dmx / s);
+    *my = (int)lround((double)dmy / s);
 }
 
 static void update_surface_size(OskApp *app)
@@ -659,28 +778,35 @@ static void update_surface_size(OskApp *app)
 static void apply_input_region(OskApp *app)
 {
     if (!app->surface || !app->compositor) return;
+    double s = osk_view_scale(app);
+    int lw = app->logical_width > 0 ? app->logical_width
+                                    : (int)lround((double)app->width / s);
+    int lh = app->logical_height > 0 ? app->logical_height
+                                     : (int)lround((double)app->height / s);
+    if (lw <= 0 || lh <= 0) return;
     int top = 0;
-    if (app->osk.show_candidates) {
+    if (!app->osk.numeric && app->osk.show_candidates) {
         top = app->osk.candidate_height > 0 ? app->osk.candidate_height
                                             : CANDIDATE_BAR_H;
     }
-    if (top < 0 || top >= app->height) top = 0;
-    int body_h = app->height - top;
+    top = (int)lround((double)top / s);
+    if (top < 0 || top >= lh) top = 0;
+    int body_h = lh - top;
     if (body_h <= 0) return;
 
     struct wl_region *region = wl_compositor_create_region(app->compositor);
     if (!region) return;
     if (app->osk.layout != OSK_LAYOUT_SPLIT || app->osk.layer == 1) {
-        wl_region_add(region, 0, top, app->width, body_h);
+        wl_region_add(region, 0, top, lw, body_h);
     } else {
-        int gap = app->width * (g_cfg.split_gap > 0 ? g_cfg.split_gap : 12) / 100;
-        int mid = app->width / 2;
+        int gap = lw * (g_cfg.split_gap > 0 ? g_cfg.split_gap : 12) / 100;
+        int mid = lw / 2;
         int lr = mid - gap / 2;
         int rl = mid + gap / 2;
         if (lr < 1) lr = 1;
-        if (rl > app->width - 1) rl = app->width - 1;
+        if (rl > lw - 1) rl = lw - 1;
         wl_region_add(region, 0, top, lr, body_h);
-        wl_region_add(region, rl, top, app->width - rl, body_h);
+        wl_region_add(region, rl, top, lw - rl, body_h);
     }
     wl_surface_set_input_region(app->surface, region);
     wl_region_destroy(region);
@@ -810,14 +936,43 @@ static void destroy_surface(OskApp *app)
         zwlr_layer_surface_v1_destroy(app->layer_surface);
         app->layer_surface = NULL;
     }
+    if (app->fractional_scale) {
+        wp_fractional_scale_v1_destroy(app->fractional_scale);
+        app->fractional_scale = NULL;
+    }
+    if (app->viewport) {
+        wp_viewport_destroy(app->viewport);
+        app->viewport = NULL;
+    }
     if (app->surface) {
         wl_surface_destroy(app->surface);
         app->surface = NULL;
     }
     app->configured = false;
+    app->logical_width = 0;
+    app->logical_height = 0;
     app->width = 0;
     app->height = 0;
 }
+
+static void preferred_scale(void *data, struct wp_fractional_scale_v1 *obj,
+                            uint32_t scale)
+{
+    (void)obj;
+    OskApp *app = data;
+    if (!scale) return;
+    double s = (double)scale / 120.0;
+    if (s < 0.5) s = 0.5;
+    if (s > 4.0) s = 4.0;
+    if (fabs(s - app->view_scale) < 0.005) return;
+    app->view_scale = s;
+    if (app->layer_surface && app->surface)
+        update_surface_size(app);
+}
+
+static const struct wp_fractional_scale_v1_listener fractional_scale_listener = {
+    preferred_scale,
+};
 
 static void ensure_surface(OskApp *app)
 {
@@ -826,6 +981,18 @@ static void ensure_surface(OskApp *app)
     uint32_t anchor = 0;
     surface_geometry(app, &w, &h, &anchor, &mx, &my);
     app->surface = wl_compositor_create_surface(app->compositor);
+    if (app->viewporter) {
+        app->viewport = wp_viewporter_get_viewport(app->viewporter, app->surface);
+    }
+    if (app->fractional_scale_mgr && app->viewport) {
+        app->fractional_scale =
+            wp_fractional_scale_manager_v1_get_fractional_scale(
+                app->fractional_scale_mgr, app->surface);
+        if (app->fractional_scale) {
+            wp_fractional_scale_v1_add_listener(app->fractional_scale,
+                                                &fractional_scale_listener, app);
+        }
+    }
     app->layer_surface = zwlr_layer_shell_v1_get_layer_surface(
         app->layer_shell, app->surface, app->output, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY,
         "armdeck-osk");
@@ -898,6 +1065,9 @@ static int acquire_buffer(OskApp *app)
 static void present_buffer(OskApp *app, int idx)
 {
     if (!app->surface || !app->buffers[idx]) return;
+    if (app->viewport && app->logical_width > 0 && app->logical_height > 0)
+        wp_viewport_set_destination(app->viewport, app->logical_width,
+                                    app->logical_height);
     wl_surface_attach(app->surface, app->buffers[idx], 0, 0);
     wl_surface_damage_buffer(app->surface, 0, 0, app->width, app->height);
     wl_surface_commit(app->surface);
@@ -939,7 +1109,7 @@ static void anim_tick(OskApp *app)
     if (t >= 1.0f) {
         app->anim_active = false;
         app->anim_offset = app->anim_to;
-        if (!app->visible) unmap_surface(app);
+        if (!app->visible) redraw(app);
     }
     if (app->anim_active || app->visible) redraw(app);
 }
@@ -1009,9 +1179,13 @@ static void hide_keyboard(OskApp *app)
                         app->height, (uint32_t)g_cfg.anim_ms);
         redraw(app);
     } else {
+        /* Keep the layer surface mapped with a fully transparent frame.
+         * Unmapping and remapping the same zwlr_layer_surface_v1 triggers a
+         * protocol error on this compositor, killing the keyboard process and
+         * delaying the next wake-up behind the supervisor restart. */
         app->anim_active = false;
-        app->anim_offset = 0;
-        unmap_surface(app);
+        app->anim_offset = app->height;
+        redraw(app);
     }
 }
 
@@ -1041,7 +1215,8 @@ static void pointer_motion(void *data, struct wl_pointer *p, uint32_t time,
 {
     (void)p; (void)time;
     OskApp *app = data;
-    int idx = osk_hit(&app->osk, wl_fixed_to_int(sx), wl_fixed_to_int(sy));
+    int idx = osk_hit(&app->osk, fixed_to_design(app, sx),
+                      fixed_to_design(app, sy));
     if (idx >= 0) app->osk.focus = idx;
     if (app->osk.pressed >= 0 && idx != app->osk.pressed) {
         app->osk.pressed = idx;
@@ -1089,7 +1264,8 @@ static void touch_down(void *data, struct wl_touch *t, uint32_t serial,
 {
     (void)t; (void)serial; (void)time; (void)surface;
     OskApp *app = data;
-    int idx = osk_hit(&app->osk, wl_fixed_to_int(sx), wl_fixed_to_int(sy));
+    int idx = osk_hit(&app->osk, fixed_to_design(app, sx),
+                      fixed_to_design(app, sy));
     if (idx >= 0) {
         app->osk.focus = idx;
         app->osk.pressed = idx;
@@ -1151,6 +1327,11 @@ static void im_activate(void *data, struct zwp_input_method_v2 *im)
     app->im_surrounding[0] = 0;
     app->im_cursor = 0;
     app->im_anchor = 0;
+    app->osk.numeric = purpose_numeric(app->im_purpose) ? 1 : 0;
+    if (app->width > 0) {
+        osk_layout(&app->osk, app->width, app->height);
+        if (app->osk.focus >= app->osk.key_count) app->osk.focus = 0;
+    }
     show_keyboard(app);
 }
 
@@ -1159,6 +1340,8 @@ static void im_deactivate(void *data, struct zwp_input_method_v2 *im)
     (void)im;
     OskApp *app = data;
     app->im_active = false;
+    app->im_purpose = 0;
+    app->osk.numeric = 0;
     hide_keyboard(app);
 }
 
@@ -1184,7 +1367,28 @@ static void im_text_change_cause(void *data, struct zwp_input_method_v2 *im,
 static void im_content_type(void *data, struct zwp_input_method_v2 *im,
                             uint32_t hint, uint32_t purpose)
 {
-    (void)data; (void)im; (void)hint; (void)purpose;
+    (void)im;
+    (void)hint;
+    OskApp *app = data;
+    app->im_purpose = purpose;
+    int numeric = purpose_numeric(purpose) ? 1 : 0;
+    if (app->osk.numeric == numeric) return;
+    app->osk.numeric = numeric;
+    if (numeric) {
+        app->osk.preedit[0] = 0;
+        app->osk.candidate_count = 0;
+        app->osk.candidate_mode = false;
+        app->osk.candidate_focus = 0;
+        app->osk.layer = 0;
+    }
+    if (app->width > 0) {
+        osk_layout(&app->osk, app->width, app->height);
+        app->osk.focus = 0;
+    }
+    if (app->visible) {
+        apply_input_region(app);
+        redraw(app);
+    }
 }
 
 static void im_done(void *data, struct zwp_input_method_v2 *im)
@@ -1241,6 +1445,11 @@ static void registry_global(void *data, struct wl_registry *reg, uint32_t name,
     } else if (!strcmp(interface, zwlr_layer_shell_v1_interface.name)) {
         app->layer_shell = wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface,
                                             version < 2 ? version : 2);
+    } else if (!strcmp(interface, wp_viewporter_interface.name)) {
+        app->viewporter = wl_registry_bind(reg, name, &wp_viewporter_interface, 1);
+    } else if (!strcmp(interface, wp_fractional_scale_manager_v1_interface.name)) {
+        app->fractional_scale_mgr = wl_registry_bind(reg, name,
+            &wp_fractional_scale_manager_v1_interface, 1);
     } else if (!strcmp(interface, zwp_input_method_manager_v2_interface.name)) {
         app->im_manager = wl_registry_bind(reg, name,
                                            &zwp_input_method_manager_v2_interface, 1);
@@ -1275,8 +1484,10 @@ static int create_socket(OskApp *app)
 
 int main(void)
 {
+    ensure_wayland_display();
     OskApp *app = &g_app;
     memset(app, 0, sizeof(*app));
+    app->view_scale = 1.0;
     signal(SIGPIPE, SIG_IGN);
     app->running = true;
     app->osk.focus = 0;

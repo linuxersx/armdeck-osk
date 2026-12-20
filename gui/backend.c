@@ -116,6 +116,7 @@ static void pointer_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
 typedef struct {
     bool swap_ab;
     bool swap_xy;
+    bool swap_ps;
     bool custom;
     int confirm_btn;
     int cancel_btn;
@@ -128,6 +129,7 @@ typedef struct {
 static PadMap g_map = {
     .swap_ab = false,
     .swap_xy = false,
+    .swap_ps = false,
     .custom = false,
     .confirm_btn = SDL_CONTROLLER_BUTTON_A,
     .cancel_btn = SDL_CONTROLLER_BUTTON_B,
@@ -148,6 +150,11 @@ void backend_configure_gamepad(bool swap_ab, bool swap_xy, bool custom,
     g_map.cancel_btn = cancel_btn;
     g_map.menu1_btn = menu1_btn;
     g_map.menu2_btn = menu2_btn;
+}
+
+void backend_set_swap_ps(bool on)
+{
+    g_map.swap_ps = on;
 }
 
 void backend_set_capture(bool enabled)
@@ -173,6 +180,33 @@ static void emit(Backend *b, InputAction a, const char *text)
 static void open_controller(Backend *b, int index)
 {
     if (b->controller) return;
+    /* Use the same evdev Switch Pro mapping as Taiji and the on-screen
+     * keyboard.  SDL's built-in Switch Pro mapping is shifted by one raw
+     * button (capture is KEY_RECORD and skipped by SDL's evdev button list),
+     * which also makes printed A/B appear swapped. */
+    {
+        Uint16 vendor = SDL_JoystickGetDeviceVendor(index);
+        Uint16 product = SDL_JoystickGetDeviceProduct(index);
+        if (vendor == 0x057e && product == 0x2009) {
+            SDL_JoystickGUID guid = SDL_JoystickGetDeviceGUID(index);
+            char gs[64] = {0};
+            SDL_JoystickGetGUIDString(guid, gs, sizeof(gs));
+            char map[768];
+            snprintf(map, sizeof(map),
+                     "%s,Nintendo Switch Pro Controller,"
+                     "a:b0,b:b1,x:b3,y:b2,back:b8,start:b9,guide:b10,"
+                     "leftshoulder:b4,rightshoulder:b5,"
+                     "lefttrigger:b6,righttrigger:b7,"
+                     "leftstick:b11,rightstick:b12,"
+                     "leftx:a0,lefty:a1,rightx:a2,righty:a3,"
+                     "dpup:h0.1,dpleft:h0.8,dpdown:h0.4,dpright:h0.2",
+                     gs);
+            int rc = SDL_GameControllerAddMapping(map);
+            if (rc < 0)
+                fprintf(stderr, "[armdeck-osk] switch pro mapping override failed: %s\n",
+                        SDL_GetError());
+        }
+    }
     if (!SDL_IsGameController(index)) return;
     b->controller = SDL_GameControllerOpen(index);
     if (!b->controller) return;
@@ -230,7 +264,8 @@ static void open_controller(Backend *b, int index)
     }
     /* The settings UI follows the printed labels: Nintendo A (right)
      * confirms, B (bottom) goes back; Xbox A (bottom) confirms, B (right)
-     * goes back.  No A/B swap is applied here. */
+     * goes back.  SDL's positional A/B is mirrored on Switch, so swap the
+     * face buttons there before mapping confirm/cancel. */
     SDL_GameControllerEventState(SDL_ENABLE);
     fprintf(stderr, "[armdeck-osk] controller connected: %s\n", b->controller_name);
 }
@@ -252,7 +287,6 @@ static void close_controller(Backend *b, SDL_JoystickID id)
 
 static InputAction map_face_button(Backend *b, int button, bool down)
 {
-    (void)b;
     if (!down) return IN_NONE;
 
     if (g_map.capture) {
@@ -269,8 +303,17 @@ static InputAction map_face_button(Backend *b, int button, bool down)
         return IN_NONE;
     }
 
-    if (button == SDL_CONTROLLER_BUTTON_A) return g_map.swap_ab ? IN_PAD_CANCEL : IN_PAD_CONFIRM;
-    if (button == SDL_CONTROLLER_BUTTON_B) return g_map.swap_ab ? IN_PAD_CONFIRM : IN_PAD_CANCEL;
+    bool swap_ab = g_map.swap_ab;
+    if (b && b->controller_family == 2 && g_map.swap_ps)
+        swap_ab = !swap_ab;
+    if (b && b->controller_family == 3) {
+        if (button == SDL_CONTROLLER_BUTTON_A) button = SDL_CONTROLLER_BUTTON_B;
+        else if (button == SDL_CONTROLLER_BUTTON_B) button = SDL_CONTROLLER_BUTTON_A;
+        else if (button == SDL_CONTROLLER_BUTTON_X) button = SDL_CONTROLLER_BUTTON_Y;
+        else if (button == SDL_CONTROLLER_BUTTON_Y) button = SDL_CONTROLLER_BUTTON_X;
+    }
+    if (button == SDL_CONTROLLER_BUTTON_A) return swap_ab ? IN_PAD_CANCEL : IN_PAD_CONFIRM;
+    if (button == SDL_CONTROLLER_BUTTON_B) return swap_ab ? IN_PAD_CONFIRM : IN_PAD_CANCEL;
     if (button == SDL_CONTROLLER_BUTTON_X) return g_map.swap_xy ? IN_Y : IN_X;
     if (button == SDL_CONTROLLER_BUTTON_Y) return g_map.swap_xy ? IN_X : IN_Y;
     return IN_NONE;
@@ -566,6 +609,12 @@ bool backend_init(Backend *b, int width, int height, BackendInputCb cb, void *us
     b->controller_id = -1;
     b->controller_family = 0;
 
+    /* Match Taiji: use evdev so the Switch Pro raw layout is deterministic
+     * and our mapping override above applies. */
+    setenv("SDL_JOYSTICK_HIDAPI", "0", 1);
+    /* We apply the Switch label swap explicitly in map_face_button, matching
+     * Taiji; ask SDL2 for positional events so it does not swap a second time. */
+    SDL_SetHint(SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS, "0");
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_AUDIO | SDL_INIT_EVENTS) != 0) {
         fprintf(stderr, "[armdeck-osk] SDL_Init failed: %s\n", SDL_GetError());
         return false;
@@ -754,6 +803,32 @@ int backend_controller_axis(Backend *b, int axis)
 const char *backend_controller_name(Backend *b)
 {
     return b->controller ? b->controller_name : NULL;
+}
+
+static bool controller_is_ps(Backend *b)
+{
+    return b && b->controller && b->controller_family == 2;
+}
+
+static bool confirm_cancel_swapped(Backend *b)
+{
+    bool swapped = g_map.swap_ab;
+    if (controller_is_ps(b) && g_map.swap_ps) swapped = !swapped;
+    return swapped;
+}
+
+const char *backend_button_confirm_label(Backend *b)
+{
+    bool ps = controller_is_ps(b);
+    if (confirm_cancel_swapped(b)) return ps ? "\u25cb" : "B";
+    return ps ? "\u00d7" : "A";
+}
+
+const char *backend_button_cancel_label(Backend *b)
+{
+    bool ps = controller_is_ps(b);
+    if (confirm_cancel_swapped(b)) return ps ? "\u00d7" : "A";
+    return ps ? "\u25cb" : "B";
 }
 
 const char *backend_shoulder_left_label(Backend *b)

@@ -54,3 +54,11 @@ systemctl --user enable --now armdeck-oskd.service
 ```
 
 The Taiji session starts the daemon automatically.
+
+## Numeric input
+
+When a Wayland text-input client requests a numeric content purpose
+(`digits`, `number`, `phone`, `date`, `time`, `datetime`), the OSK switches
+to a centered numeric keypad (0-9, backspace, clear, cancel, confirm) and
+hides the candidate bar.  The `numeric` / `alpha` socket commands can be used
+to preview the modes.

@@ -22,19 +22,29 @@ static void on_signal(int sig)
     if (g_child > 0) kill(g_child, SIGTERM);
 }
 
+static void ensure_wayland_display(void)
+{
+    const char *wd = getenv("WAYLAND_DISPLAY");
+    if (wd && *wd) return;
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    if (!rt || !*rt) return;
+    for (int i = 0; i < 8; i++) {
+        char p[700];
+        snprintf(p, sizeof(p), "%s/wayland-%d", rt, i);
+        if (access(p, F_OK) == 0) {
+            setenv("WAYLAND_DISPLAY", strrchr(p, '/') + 1, 1);
+            return;
+        }
+    }
+}
+
 static void runtime_path(const char *suffix, char *out, size_t n)
 {
     const char *runtime = getenv("XDG_RUNTIME_DIR");
-    const char *sid = getenv("XDG_SESSION_ID");
     const char *wd = getenv("WAYLAND_DISPLAY");
     char safe[96] = "default";
     if (wd && *wd) {
         size_t j = 0;
-        if (sid && *sid) {
-            for (const char *p = sid; *p && j + 1 < sizeof(safe); p++)
-                safe[j++] = (*p == '/' || *p == ' ') ? '_' : *p;
-            if (j + 1 < sizeof(safe)) safe[j++] = '-';
-        }
         for (const char *p = wd; *p && j + 1 < sizeof(safe); p++)
             safe[j++] = (*p == '/' || *p == ' ') ? '_' : *p;
         safe[j] = 0;
@@ -97,6 +107,7 @@ static void ensure_runtime_dir(void)
 
 int main(void)
 {
+    ensure_wayland_display();
     ensure_runtime_dir();
     signal(SIGTERM, on_signal);
     signal(SIGINT, on_signal);
@@ -147,9 +158,18 @@ int main(void)
         else
             snprintf(msg, sizeof(msg), "armdeck-osk exited after %ds", secs);
         log_line(msg);
-        if (secs >= 5) backoff = 1;
-        sleep((unsigned)backoff);
-        if (backoff < 5) backoff++;
+        if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+            /* Workspace switches close the layer surface and make the
+             * keyboard exit cleanly.  Restart it immediately so the next
+             * keyboard wake-up is not delayed by the crash backoff. */
+            backoff = 1;
+            struct timespec fast = {0, 100000000};
+            nanosleep(&fast, NULL);
+        } else {
+            if (secs >= 5) backoff = 1;
+            sleep((unsigned)backoff);
+            if (backoff < 5) backoff++;
+        }
     }
     if (g_child > 0) {
         kill(g_child, SIGTERM);
