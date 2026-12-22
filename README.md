@@ -33,16 +33,27 @@ reload it over the socket.
 
 ## Socket
 
+All runtime files use the same per-display naming convention:
+
 ```text
-$XDG_RUNTIME_DIR/armdeck-osk/osk-<session>-<display>.sock
+$XDG_RUNTIME_DIR/armdeck-osk/osk-<WAYLAND_DISPLAY>.sock
+$XDG_RUNTIME_DIR/armdeck-osk/osk-<WAYLAND_DISPLAY>.visible
+$XDG_RUNTIME_DIR/armdeck-osk/osk-<WAYLAND_DISPLAY>.pid
+$XDG_RUNTIME_DIR/armdeck-osk/osk-<WAYLAND_DISPLAY>.settings.active
 ```
+
+Characters `/` and spaces in `WAYLAND_DISPLAY` are replaced with `_`; an
+unset display uses `default`.  The input daemon also accepts the legacy
+unsuffixed `$XDG_RUNTIME_DIR/armdeck-osk/settings.active` flag written by
+older settings builds.
 
 Commands:
 
 ```text
 show, hide, toggle, reload
 up, down, left, right, confirm, cancel
-backspace, space, enter, lang, page_prev, page_next
+backspace, space, enter, lang, symbols, numeric, alpha
+cand_next, cand_prev
 theme <preset> <bg> <surface> <card> <card_soft> <elevated> <text> <text2>
       <text3> <accent> <accent2> <border> <border_focus> <light>
 ```

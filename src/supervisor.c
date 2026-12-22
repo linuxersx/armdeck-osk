@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,6 +12,8 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+#include "osk_runtime.h"
 
 static volatile sig_atomic_t g_stop;
 static pid_t g_child;
@@ -40,17 +43,64 @@ static void ensure_wayland_display(void)
 
 static void runtime_path(const char *suffix, char *out, size_t n)
 {
-    const char *runtime = getenv("XDG_RUNTIME_DIR");
-    const char *wd = getenv("WAYLAND_DISPLAY");
-    char safe[96] = "default";
-    if (wd && *wd) {
-        size_t j = 0;
-        for (const char *p = wd; *p && j + 1 < sizeof(safe); p++)
-            safe[j++] = (*p == '/' || *p == ' ') ? '_' : *p;
-        safe[j] = 0;
+    osk_rt_path(suffix, out, n);
+}
+
+static void write_visible_state(const char *value)
+{
+    char path[700];
+    runtime_path("visible", path, sizeof(path));
+    int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        (void)write(fd, value, strlen(value));
+        close(fd);
     }
-    snprintf(out, n, "%s/armdeck-osk/osk-%s.%s",
-             runtime && *runtime ? runtime : "/tmp", safe, suffix);
+}
+
+static bool proc_cmdline_is(long pid, const char *exe_name)
+{
+    if (pid <= 1) return false;
+    char proc[64];
+    snprintf(proc, sizeof(proc), "/proc/%ld/cmdline", pid);
+    FILE *c = fopen(proc, "r");
+    if (!c) return false;
+    char cmd[512];
+    size_t n = fread(cmd, 1, sizeof(cmd) - 1, c);
+    fclose(c);
+    cmd[n] = 0;
+    if (n == 0) return false;
+    const char *base = strrchr(cmd, '/');
+    base = base ? base + 1 : cmd;
+    return strcmp(base, exe_name) == 0;
+}
+
+static void resolve_osk_binary(char *out, size_t n)
+{
+    const char *env = getenv("ARMDECK_OSK_BIN");
+    if (env && *env) {
+        snprintf(out, n, "%s", env);
+        return;
+    }
+    char exe[700];
+    ssize_t len = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (len > 0) {
+        exe[len] = 0;
+        char *slash = strrchr(exe, '/');
+        if (slash) {
+            *slash = 0;
+            char sibling[760];
+            snprintf(sibling, sizeof(sibling), "%s/armdeck-osk", exe);
+            if (access(sibling, X_OK) == 0) {
+                snprintf(out, n, "%s", sibling);
+                return;
+            }
+        }
+    }
+#ifdef ARMDECK_OSK_BIN_PATH
+    snprintf(out, n, "%s", ARMDECK_OSK_BIN_PATH);
+#else
+    snprintf(out, n, "/usr/local/bin/armdeck-osk");
+#endif
 }
 
 static void log_line(const char *text)
@@ -75,25 +125,25 @@ static void stop_existing(void)
     FILE *f = fopen(path, "r");
     if (!f) return;
     long pid = 0;
-    if (fscanf(f, "%ld", &pid) != 1) { fclose(f); return; }
+    int rc = fscanf(f, "%ld", &pid);
     fclose(f);
-    if (pid <= 1) return;
-    char proc[64], cmd[512] = "";
-    snprintf(proc, sizeof(proc), "/proc/%ld/cmdline", pid);
-    FILE *c = fopen(proc, "r");
-    if (c) {
-        size_t n = fread(cmd, 1, sizeof(cmd) - 1, c);
-        cmd[n] = 0;
-        fclose(c);
+    if (rc != 1 || pid <= 1 || !proc_cmdline_is(pid, "armdeck-osk")) {
+        unlink(path);
+        return;
     }
-    if (!strstr(cmd, "armdeck-osk")) { unlink(path); return; }
-    kill((pid_t)pid, SIGTERM);
+    if (kill((pid_t)pid, SIGTERM) != 0 && errno == ESRCH) {
+        unlink(path);
+        return;
+    }
     for (int i = 0; i < 20; i++) {
-        if (access(proc, F_OK) != 0) break;
+        if (!proc_cmdline_is(pid, "armdeck-osk")) break;
         struct timespec ts = {0, 50000000};
         nanosleep(&ts, NULL);
     }
-    kill((pid_t)pid, SIGKILL);
+    /* Re-validate both existence and identity before escalating, so a reused
+     * PID or an unrelated armdeck-osk-settings process is never killed. */
+    if (proc_cmdline_is(pid, "armdeck-osk"))
+        kill((pid_t)pid, SIGKILL);
     unlink(path);
 }
 
@@ -124,16 +174,16 @@ int main(void)
     }
 
     stop_existing();
+    char osk_bin[760];
+    resolve_osk_binary(osk_bin, sizeof(osk_bin));
     int backoff = 1;
     while (!g_stop) {
-        char vpath[700];
-        runtime_path("visible", vpath, sizeof(vpath));
-        unlink(vpath);
+        write_visible_state("0\n");
         log_line("starting armdeck-osk");
         pid_t pid = fork();
         if (pid == 0) {
             setsid();
-            execl("/usr/bin/armdeck-osk", "armdeck-osk", (char *)NULL);
+            execl(osk_bin, "armdeck-osk", (char *)NULL);
             _exit(127);
         }
         if (pid < 0) {
@@ -146,6 +196,7 @@ int main(void)
         int status = 0;
         while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
         g_child = 0;
+        write_visible_state("0\n");
         if (g_stop) break;
         int secs = (int)(time(NULL) - started);
         char msg[160];
@@ -175,6 +226,7 @@ int main(void)
         kill(g_child, SIGTERM);
         waitpid(g_child, NULL, 0);
     }
+    write_visible_state("0\n");
     close(lock_fd);
     return 0;
 }

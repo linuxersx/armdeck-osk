@@ -28,6 +28,8 @@ typedef struct {
     lv_obj_t *content;
     lv_obj_t *preview;
     lv_obj_t *tabs[5];
+    lv_obj_t *float_x_s, *float_y_s, *float_w_s, *float_h_s;
+    lv_obj_t *float_x_l, *float_y_l, *float_w_l, *float_h_l;
     int page;
     char confirm_label[8];
     char cancel_label[8];

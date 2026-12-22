@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #define _GNU_SOURCE
 #include "osk.h"
+#include "osk_runtime.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -27,15 +28,32 @@
 #include "viewporter-client-protocol.h"
 #include "fractional-scale-v1-client-protocol.h"
 
+#define MAX_OUTPUTS 8
+
+typedef struct {
+    struct wl_output *obj;
+    uint32_t name;
+    uint32_t version;
+    int width;
+    int height;
+    int phys_width_mm;
+    int phys_height_mm;
+    int transform;
+    int refresh_hz;
+} OutputInfo;
+
 typedef struct {
     struct wl_display *display;
     struct wl_registry *registry;
     struct wl_compositor *compositor;
+    uint32_t compositor_version;
     struct wl_shm *shm;
     struct wl_seat *seat;
     struct wl_pointer *pointer;
     struct wl_touch *touch;
     struct wl_output *output;
+    OutputInfo outputs[MAX_OUTPUTS];
+    int output_count;
     int output_w;
     int output_h;
     int output_transform;
@@ -57,10 +75,12 @@ typedef struct {
     size_t shm_size[2];
     bool buffer_busy[2];
     int buffer_index;
+    int buffer_width, buffer_height;
     int width, height;
     bool configured;
     bool visible;
     bool running;
+    int pointer_key;
     int anim_offset;
     int anim_from;
     int anim_to;
@@ -78,6 +98,7 @@ typedef struct {
     uint32_t im_anchor;
     bool im_has_surrounding;
     char im_surrounding[4096];
+    uint32_t im_mirror_cursor;
     int socket_fd;
     struct { int fd; bool attached; } clients[16];
     int client_count;
@@ -91,7 +112,9 @@ static OskApp g_app;
 static OskConfig g_cfg;
 static OskPalette g_taiji_palette;
 static bool g_has_taiji_palette;
-static time_t g_cfg_mtime;
+static struct timespec g_cfg_mtime;
+static uint32_t g_cfg_poll_ms;
+static volatile sig_atomic_t g_signal_stop;
 
 static uint32_t g_press_ms;
 static int g_press_index = -1;
@@ -165,17 +188,7 @@ static void ensure_wayland_display(void)
 
 static void osk_runtime_path(const char *suffix, char *out, size_t n)
 {
-    const char *runtime = getenv("XDG_RUNTIME_DIR");
-    const char *wd = getenv("WAYLAND_DISPLAY");
-    char safe[96] = "default";
-    if (wd && *wd) {
-        size_t j = 0;
-        for (const char *p = wd; *p && j + 1 < sizeof(safe); p++)
-            safe[j++] = (*p == '/' || *p == ' ') ? '_' : *p;
-        safe[j] = 0;
-    }
-    snprintf(out, n, "%s/armdeck-osk/osk-%s.%s",
-             runtime && *runtime ? runtime : "/tmp", safe, suffix);
+    osk_rt_path(suffix, out, n);
 }
 
 static void write_visible_state(OskApp *app)
@@ -209,6 +222,38 @@ static void send_clients(OskApp *app, const char *line)
     }
 }
 
+static void clear_composition_state(OskApp *app, bool reset_rime)
+{
+    app->osk.preedit[0] = 0;
+    app->osk.candidate_count = 0;
+    app->osk.candidate_page = 0;
+    app->osk.candidate_mode = false;
+    app->osk.candidate_focus = 0;
+    if (reset_rime && app->osk.rime_ready) osk_rime_reset(&app->osk.rime);
+}
+
+static void set_rime_chinese_option(OskApp *app)
+{
+    if (!app->osk.rime_ready) return;
+    osk_rime_set_chinese(&app->osk.rime,
+                         app->osk.lang == 1 && !app->osk.numeric);
+}
+
+static void set_numeric_mode(OskApp *app, int numeric)
+{
+    numeric = numeric ? 1 : 0;
+    if (app->osk.numeric == numeric) return;
+    app->osk.numeric = numeric;
+    if (numeric) app->osk.layer = 0;
+    g_press_index = -1;
+    app->osk.pressed = -1;
+    clear_composition_state(app, true);
+    set_rime_chinese_option(app);
+    if (app->width > 0) osk_layout(&app->osk, app->width, app->height);
+    app->osk.focus = 0;
+    if (app->surface) apply_input_region(app);
+}
+
 static bool purpose_numeric(uint32_t purpose)
 {
     /* text-input-v3 content purpose: digits, number, phone, date, time, datetime */
@@ -224,27 +269,45 @@ static bool im_commit_text(OskApp *app, const char *text)
     return true;
 }
 
+static size_t utf8_prev_char_len(const char *s, size_t cursor)
+{
+    if (!s || cursor == 0) return 0;
+    size_t k = 1;
+    while (k < cursor && k < 4 &&
+           ((unsigned char)s[cursor - k] & 0xC0) == 0x80)
+        k++;
+    unsigned char lead = (unsigned char)s[cursor - k];
+    size_t expect = 1;
+    if ((lead & 0x80) == 0) expect = 1;
+    else if ((lead & 0xE0) == 0xC0) expect = 2;
+    else if ((lead & 0xF0) == 0xE0) expect = 3;
+    else if ((lead & 0xF8) == 0xF0) expect = 4;
+    else return 1; /* malformed continuation byte */
+    if (k != expect) return 1;
+    return k;
+}
+
 static bool im_delete_backspace(OskApp *app)
 {
     if (!app->im || !app->im_active) return false;
     if (app->im_has_surrounding) {
-        size_t n = 1;
         size_t len = strlen(app->im_surrounding);
-        size_t cursor = app->im_cursor;
+        size_t cursor = app->im_mirror_cursor;
         if (cursor > len) cursor = len;
         if (cursor > 0) {
-            size_t k = 1;
-            while (k < cursor &&
-                   ((unsigned char)app->im_surrounding[cursor - k] & 0xC0) == 0x80)
-                k++;
-            n = k;
+            size_t n = utf8_prev_char_len(app->im_surrounding, cursor);
+            if (n == 0) n = 1;
+            zwp_input_method_v2_delete_surrounding_text(app->im,
+                                                        (uint32_t)n, 0);
+            zwp_input_method_v2_commit(app->im, app->im_serial);
+            return true;
         }
-        zwp_input_method_v2_delete_surrounding_text(app->im, (uint32_t)n, 0);
-    } else {
-        /* Terminals like Konsole do not expose surrounding text.  A plain
-         * backspace byte is handled by the line editor (readline). */
-        zwp_input_method_v2_commit_string(app->im, "\b");
+        /* cursor == 0: there is nothing before the cursor to delete via
+         * surrounding text; fall through to a plain backspace commit. */
     }
+    /* Terminals like Konsole do not expose surrounding text.  A plain
+     * backspace byte is handled by the line editor (readline). */
+    zwp_input_method_v2_commit_string(app->im, "\b");
     zwp_input_method_v2_commit(app->im, app->im_serial);
     return true;
 }
@@ -304,30 +367,17 @@ static void rime_text_key(OskApp *app, const char *text)
 static void toggle_language(OskApp *app)
 {
     app->osk.lang = app->osk.lang ? 0 : 1;
-    if (app->osk.rime_ready) {
-        osk_rime_reset(&app->osk.rime);
-        osk_rime_set_chinese(&app->osk.rime, app->osk.lang == 1);
-        update_rime_context(app);
-    }
-    app->osk.preedit[0] = 0;
-    app->osk.candidate_count = 0;
-    app->osk.candidate_mode = false;
-    app->osk.candidate_focus = 0;
+    clear_composition_state(app, true);
+    set_rime_chinese_option(app);
     if (app->width > 0) osk_layout(&app->osk, app->width, app->height);
 }
 
 static void toggle_symbols(OskApp *app)
 {
     app->osk.layer = app->osk.layer ? 0 : 1;
-    app->osk.preedit[0] = 0;
-    app->osk.candidate_count = 0;
-    app->osk.candidate_mode = false;
-    if (app->osk.rime_ready) {
-        osk_rime_reset(&app->osk.rime);
-        osk_rime_set_chinese(&app->osk.rime, app->osk.lang == 1);
-        update_rime_context(app);
-    }
-    osk_layout(&app->osk, app->width, app->height);
+    clear_composition_state(app, true);
+    set_rime_chinese_option(app);
+    if (app->width > 0) osk_layout(&app->osk, app->width, app->height);
     app->osk.focus = 0;
 }
 
@@ -350,16 +400,17 @@ static void activate_key(OskApp *app, int index)
             if (app->osk.shift && text[0] >= 'a' && text[0] <= 'z')
                 text[0] = (char)(text[0] - 'a' + 'A');
             if (app->osk.lang == 1 && app->osk.rime_ready) {
+                bool selected = false;
                 if (text[0] >= '1' && text[0] <= '8' &&
                     app->osk.candidate_count > 0) {
                     int idx = text[0] - '1';
                     if (idx < app->osk.candidate_count) {
                         osk_rime_select(&app->osk.rime, idx);
                         commit_rime_result(app);
+                        selected = true;
                     }
-                } else {
-                    rime_text_key(app, text);
                 }
+                if (!selected) rime_text_key(app, text);
             } else if (app->osk.lang == 1) {
                 size_t n = strlen(app->osk.preedit);
                 if (n + 1 < sizeof(app->osk.preedit)) {
@@ -434,13 +485,10 @@ static void activate_key(OskApp *app, int index)
             hide_keyboard(app);
             return;
         case OSK_KEY_CLEAR:
-            if (app->im && app->im_active && app->im_has_surrounding) {
-                size_t len = strlen(app->im_surrounding);
-                size_t n = app->im_cursor;
-                if (n > len) n = len;
-                if (n > 0)
-                    zwp_input_method_v2_delete_surrounding_text(app->im,
-                                                                (uint32_t)n, 0);
+            if (app->im && app->im_active && app->im_has_surrounding &&
+                app->im_cursor > 0) {
+                zwp_input_method_v2_delete_surrounding_text(app->im,
+                                                            app->im_cursor, 0);
                 zwp_input_method_v2_commit(app->im, app->im_serial);
             } else {
                 send_clients(app, "CLEAR\n");
@@ -531,18 +579,7 @@ static void handle_command(OskApp *app, const char *cmd)
     }
     else if (!strcmp(cmd, "numeric") || !strcmp(cmd, "alpha")) {
         int numeric = !strcmp(cmd, "numeric") ? 1 : 0;
-        if (app->osk.numeric != numeric) {
-            app->osk.numeric = numeric;
-            if (numeric) {
-                app->osk.preedit[0] = 0;
-                app->osk.candidate_count = 0;
-                app->osk.candidate_mode = false;
-                app->osk.layer = 0;
-            }
-            if (app->width > 0) osk_layout(&app->osk, app->width, app->height);
-            app->osk.focus = 0;
-            apply_input_region(app);
-        }
+        set_numeric_mode(app, numeric);
     }
     else if (!strcmp(cmd, "lang")) {
         toggle_language(app);
@@ -605,26 +642,62 @@ static void shm_format(void *data, struct wl_shm *shm, uint32_t format)
 
 static const struct wl_shm_listener shm_listener = { shm_format };
 
+static int find_output_index(OskApp *app, struct wl_output *output)
+{
+    for (int i = 0; i < app->output_count; i++)
+        if (app->outputs[i].obj == output) return i;
+    return -1;
+}
+
+static void apply_primary_output(OskApp *app)
+{
+    if (app->output_count > 0) {
+        OutputInfo *o = &app->outputs[0];
+        app->output = o->obj;
+        app->output_w = o->width > 0 ? o->width : 1280;
+        app->output_h = o->height > 0 ? o->height : 720;
+        app->output_transform = o->transform;
+        app->refresh_hz = o->refresh_hz;
+    } else {
+        app->output = NULL;
+        app->output_w = 1280;
+        app->output_h = 720;
+        app->output_transform = WL_OUTPUT_TRANSFORM_NORMAL;
+        app->refresh_hz = 0;
+    }
+}
+
 static void output_geometry(void *data, struct wl_output *output, int32_t x, int32_t y,
                             int32_t pw, int32_t ph, int32_t subpixel,
                             const char *make, const char *model, int32_t transform)
 {
-    (void)output; (void)x; (void)y; (void)subpixel; (void)make; (void)model;
+    (void)x; (void)y; (void)subpixel; (void)make; (void)model;
     OskApp *app = data;
-    app->output_w = pw;
-    app->output_h = ph;
-    app->output_transform = transform;
+    int idx = find_output_index(app, output);
+    if (idx < 0) return;
+    OutputInfo *o = &app->outputs[idx];
+    o->phys_width_mm = pw;
+    o->phys_height_mm = ph;
+    o->transform = transform;
+    if (idx == 0) app->output_transform = transform;
 }
 
 static void output_mode(void *data, struct wl_output *output, uint32_t flags,
                         int32_t width, int32_t height, int32_t refresh)
 {
-    (void)output;
     OskApp *app = data;
+    int idx = find_output_index(app, output);
+    if (idx < 0) return;
     if (flags & WL_OUTPUT_MODE_CURRENT) {
-        app->output_w = width;
-        app->output_h = height;
-        if (refresh > 0) app->refresh_hz = (int)((refresh + 500) / 1000);
+        OutputInfo *o = &app->outputs[idx];
+        o->width = width;
+        o->height = height;
+        if (refresh > 0) o->refresh_hz = (int)((refresh + 500) / 1000);
+        if (idx == 0) {
+            app->output_w = width;
+            app->output_h = height;
+            if (refresh > 0) app->refresh_hz = o->refresh_hz;
+        }
     }
 }
 
@@ -651,7 +724,7 @@ static void layer_configure(void *data, struct zwlr_layer_surface_v1 *surface,
     if (app->height < 1) app->height = 1;
     app->configured = true;
     osk_layout(&app->osk, app->width, app->height);
-    apply_input_region(app);
+    if (app->visible) apply_input_region(app);
     if (app->viewport && app->logical_width > 0 && app->logical_height > 0)
         wp_viewport_set_destination(app->viewport, app->logical_width,
                                     app->logical_height);
@@ -706,10 +779,10 @@ static void surface_geometry_design(OskApp *app, int *w, int *h,
         oh = tmp;
     }
     if (g_cfg.mode == OSK_MODE_FLOATING) {
+        int fx = cfg_clamp(g_cfg.float_x, 0, 70);
+        int fy = cfg_clamp(g_cfg.float_y, 0, 80);
         int fw = cfg_clamp(g_cfg.float_w, 30, 100);
         int fh = cfg_clamp(g_cfg.float_h, 20, 70);
-        int fx = cfg_clamp(g_cfg.float_x, 0, 90);
-        int fy = cfg_clamp(g_cfg.float_y, 0, 90);
         if (fx + fw > 100) fw = 100 - fx;
         if (fy + fh > 100) fh = 100 - fy;
         *w = ow * fw / 100;
@@ -778,6 +851,14 @@ static void update_surface_size(OskApp *app)
 static void apply_input_region(OskApp *app)
 {
     if (!app->surface || !app->compositor) return;
+    if (!app->visible) {
+        struct wl_region *empty = wl_compositor_create_region(app->compositor);
+        if (empty) {
+            wl_surface_set_input_region(app->surface, empty);
+            wl_region_destroy(empty);
+        }
+        return;
+    }
     double s = osk_view_scale(app);
     int lw = app->logical_width > 0 ? app->logical_width
                                     : (int)lround((double)app->width / s);
@@ -822,7 +903,11 @@ static void osk_apply_config(OskApp *app, bool set_language)
     app->osk.font_scale = g_cfg.font_scale;
     app->osk.show_candidates = g_cfg.show_candidates;
     app->osk.candidate_height = g_cfg.candidate_height;
-    if (set_language) app->osk.lang = g_cfg.default_lang ? 1 : 0;
+    if (set_language) {
+        app->osk.lang = g_cfg.default_lang ? 1 : 0;
+        clear_composition_state(app, true);
+    }
+    set_rime_chinese_option(app);
     const OskPalette *ov = (g_has_taiji_palette && !g_cfg.lock_theme)
                                ? &g_taiji_palette : NULL;
     osk_palette_resolve(&app->osk.theme, &g_cfg, ov);
@@ -832,18 +917,30 @@ static void osk_apply_config(OskApp *app, bool set_language)
     }
 }
 
-static time_t config_mtime(void)
+static void config_mtime(struct timespec *out)
 {
+    memset(out, 0, sizeof(*out));
     char path[700];
     osk_config_path(path, sizeof(path));
     struct stat st;
-    return stat(path, &st) == 0 ? st.st_mtime : 0;
+    if (stat(path, &st) == 0) *out = st.st_mtim;
 }
 
 static void reload_config(OskApp *app, bool force)
 {
-    time_t m = config_mtime();
-    if (!force && m == g_cfg_mtime) return;
+    uint32_t now_ms = mono_ms();
+    if (!force) {
+        if (g_cfg_poll_ms && (int32_t)(now_ms - g_cfg_poll_ms) < 250)
+            return;
+        g_cfg_poll_ms = now_ms ? now_ms : 1u;
+    } else {
+        g_cfg_poll_ms = now_ms ? now_ms : 1u;
+    }
+    struct timespec m;
+    config_mtime(&m);
+    if (!force && m.tv_sec == g_cfg_mtime.tv_sec &&
+        m.tv_nsec == g_cfg_mtime.tv_nsec)
+        return;
     g_cfg_mtime = m;
     OskConfig old = g_cfg;
     osk_config_load(&g_cfg);
@@ -863,15 +960,22 @@ static void reload_config(OskApp *app, bool force)
     }
 }
 
-static uint32_t parse_hex_color(const char *text)
+static bool parse_hex_color(const char *text, uint32_t *out)
 {
-    if (!text || !*text) return 0;
-    while (*text == '#') text++;
+    if (!text || !out) return false;
+    if (*text == '#') text++;
+    size_t len = strlen(text);
+    if (len != 6 && len != 8) return false;
+    for (size_t i = 0; i < len; i++) {
+        if (!isxdigit((unsigned char)text[i])) return false;
+    }
+    errno = 0;
     char *end = NULL;
     unsigned long v = strtoul(text, &end, 16);
-    if (end == text) return 0;
-    if (strlen(text) <= 6) return 0xFF000000u | (uint32_t)v;
-    return (uint32_t)v;
+    if (errno == ERANGE || !end || *end || (size_t)(end - text) != len)
+        return false;
+    *out = len == 6 ? (0xFF000000u | (uint32_t)v) : (uint32_t)v;
+    return true;
 }
 
 /* theme <preset> <bg> <surface> <card> <card_soft> <elevated> <text>
@@ -884,18 +988,27 @@ static void apply_theme_command(OskApp *app, const char *args)
     char *tok = strtok_r(copy, " \t", &save);
     int n = 0;
     uint32_t colors[12];
-    bool any = false;
     if (tok) {
         /* First token is the preset index; it is informational. */
         tok = strtok_r(NULL, " \t", &save);
     }
     while (tok && n < 12) {
-        colors[n] = parse_hex_color(tok);
-        if (colors[n]) any = true;
+        if (!parse_hex_color(tok, &colors[n])) return;
         n++;
         tok = strtok_r(NULL, " \t", &save);
     }
-    if (!any || n < 12) return;
+    if (n < 12) return;
+    bool light = false;
+    if (tok) {
+        if (!strcmp(tok, "1") || !strcmp(tok, "true") ||
+            !strcmp(tok, "yes") || !strcmp(tok, "on"))
+            light = true;
+        else if (!strcmp(tok, "0") || !strcmp(tok, "false") ||
+                 !strcmp(tok, "no") || !strcmp(tok, "off"))
+            light = false;
+        else
+            return;
+    }
     g_taiji_palette.bg = colors[0];
     g_taiji_palette.surface = colors[1];
     g_taiji_palette.card = colors[2];
@@ -908,7 +1021,7 @@ static void apply_theme_command(OskApp *app, const char *args)
     g_taiji_palette.accent2 = colors[9];
     g_taiji_palette.border = colors[10];
     g_taiji_palette.border_focus = colors[11];
-    g_taiji_palette.light = tok && atoi(tok) ? true : false;
+    g_taiji_palette.light = light;
     g_taiji_palette.name = "desktop";
     g_has_taiji_palette = true;
     osk_apply_config(app, false);
@@ -927,6 +1040,8 @@ static void destroy_buffers(OskApp *app)
         app->buffer_busy[i] = false;
     }
     app->buffer_index = 0;
+    app->buffer_width = 0;
+    app->buffer_height = 0;
 }
 
 static void destroy_surface(OskApp *app)
@@ -1024,7 +1139,11 @@ static void create_buffer(OskApp *app)
     if (app->width <= 0 || app->height <= 0) return;
     int stride = app->width * 4;
     size_t size = (size_t)stride * app->height;
-    if (app->shm_data[0] && app->shm_size[0] == size) return;
+    if (app->shm_data[0] &&
+        app->buffer_width == app->width &&
+        app->buffer_height == app->height &&
+        app->shm_size[0] == size)
+        return;
     destroy_buffers(app);
     for (int i = 0; i < 2; i++) {
         int fd = memfd_create("armdeck-osk", MFD_CLOEXEC);
@@ -1049,6 +1168,8 @@ static void create_buffer(OskApp *app)
         wl_buffer_add_listener(buffer, &buffer_listener, app);
     }
     app->buffer_index = 0;
+    app->buffer_width = app->width;
+    app->buffer_height = app->height;
 }
 
 static int acquire_buffer(OskApp *app)
@@ -1069,7 +1190,10 @@ static void present_buffer(OskApp *app, int idx)
         wp_viewport_set_destination(app->viewport, app->logical_width,
                                     app->logical_height);
     wl_surface_attach(app->surface, app->buffers[idx], 0, 0);
-    wl_surface_damage_buffer(app->surface, 0, 0, app->width, app->height);
+    if (app->compositor_version >= 4)
+        wl_surface_damage_buffer(app->surface, 0, 0, app->width, app->height);
+    else
+        wl_surface_damage(app->surface, 0, 0, app->width, app->height);
     wl_surface_commit(app->surface);
     wl_display_flush(app->display);
     app->buffer_busy[idx] = true;
@@ -1141,6 +1265,10 @@ static void show_keyboard(OskApp *app)
     bool was_visible = app->visible;
     reload_config(app, false);
     ensure_surface(app);
+    if (!was_visible) {
+        clear_composition_state(app, true);
+        set_rime_chinese_option(app);
+    }
     app->visible = true;
     write_visible_state(app);
     if (!app->surface) return;
@@ -1167,6 +1295,10 @@ static void show_keyboard(OskApp *app)
 static void hide_keyboard(OskApp *app)
 {
     app->visible = false;
+    clear_composition_state(app, true);
+    g_press_index = -1;
+    app->osk.pressed = -1;
+    app->pointer_key = -1;
     write_visible_state(app);
     if (!app->configured || !app->surface) return;
     struct wl_region *empty = wl_compositor_create_region(app->compositor);
@@ -1191,7 +1323,11 @@ static void hide_keyboard(OskApp *app)
 
 static void release_key(OskApp *app, int idx)
 {
-    if (idx < 0) { redraw(app); return; }
+    if (idx < 0 || idx >= app->osk.key_count) {
+        g_press_index = -1;
+        redraw(app);
+        return;
+    }
     if (idx == g_press_index &&
         app->osk.keys[idx].action == OSK_KEY_BACKSPACE &&
         mono_ms() - g_press_ms >= 600) {
@@ -1206,10 +1342,23 @@ static void release_key(OskApp *app, int idx)
 
 static void pointer_enter(void *data, struct wl_pointer *p, uint32_t serial,
                           struct wl_surface *surface, wl_fixed_t sx, wl_fixed_t sy)
-{ (void)data; (void)p; (void)serial; (void)surface; (void)sx; (void)sy; }
+{
+    (void)p; (void)serial; (void)surface; (void)sx; (void)sy;
+    OskApp *app = data;
+    app->pointer_key = -1;
+}
 static void pointer_leave(void *data, struct wl_pointer *p, uint32_t serial,
                           struct wl_surface *surface)
-{ (void)data; (void)p; (void)serial; (void)surface; }
+{
+    (void)p; (void)serial; (void)surface;
+    OskApp *app = data;
+    app->pointer_key = -1;
+    if (app->osk.pressed >= 0) {
+        app->osk.pressed = -1;
+        g_press_index = -1;
+        redraw(app);
+    }
+}
 static void pointer_motion(void *data, struct wl_pointer *p, uint32_t time,
                            wl_fixed_t sx, wl_fixed_t sy)
 {
@@ -1217,6 +1366,8 @@ static void pointer_motion(void *data, struct wl_pointer *p, uint32_t time,
     OskApp *app = data;
     int idx = osk_hit(&app->osk, fixed_to_design(app, sx),
                       fixed_to_design(app, sy));
+    if (idx < 0 || idx >= app->osk.key_count) idx = -1;
+    app->pointer_key = idx;
     if (idx >= 0) app->osk.focus = idx;
     if (app->osk.pressed >= 0 && idx != app->osk.pressed) {
         app->osk.pressed = idx;
@@ -1230,10 +1381,11 @@ static void pointer_button(void *data, struct wl_pointer *p, uint32_t serial,
     OskApp *app = data;
     if (button != BTN_LEFT) return;
     if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
-        struct wl_pointer *dummy = NULL; (void)dummy;
-        /* position is tracked by motion; use focus from last motion */
-        app->osk.pressed = app->osk.focus;
-        g_press_index = app->osk.focus;
+        int idx = app->pointer_key;
+        if (idx < 0 || idx >= app->osk.key_count) return;
+        app->osk.focus = idx;
+        app->osk.pressed = idx;
+        g_press_index = idx;
         g_press_ms = mono_ms();
         redraw(app);
     } else {
@@ -1290,7 +1442,10 @@ static void touch_motion(void *data, struct wl_touch *t, uint32_t time,
 static void touch_frame(void *data, struct wl_touch *t) { (void)data; (void)t; }
 static void touch_cancel(void *data, struct wl_touch *t)
 {
-    (void)t; OskApp *app = data; app->osk.pressed = -1; redraw(app);
+    (void)t; OskApp *app = data;
+    app->osk.pressed = -1;
+    g_press_index = -1;
+    redraw(app);
 }
 static void touch_shape(void *data, struct wl_touch *t, int32_t id, wl_fixed_t major, wl_fixed_t minor)
 { (void)data; (void)t; (void)id; (void)major; (void)minor; }
@@ -1326,8 +1481,12 @@ static void im_activate(void *data, struct zwp_input_method_v2 *im)
     app->im_has_surrounding = false;
     app->im_surrounding[0] = 0;
     app->im_cursor = 0;
+    app->im_mirror_cursor = 0;
     app->im_anchor = 0;
-    app->osk.numeric = purpose_numeric(app->im_purpose) ? 1 : 0;
+    clear_composition_state(app, true);
+    int numeric = purpose_numeric(app->im_purpose) ? 1 : 0;
+    set_numeric_mode(app, numeric);
+    set_rime_chinese_option(app);
     if (app->width > 0) {
         osk_layout(&app->osk, app->width, app->height);
         if (app->osk.focus >= app->osk.key_count) app->osk.focus = 0;
@@ -1341,7 +1500,10 @@ static void im_deactivate(void *data, struct zwp_input_method_v2 *im)
     OskApp *app = data;
     app->im_active = false;
     app->im_purpose = 0;
-    app->osk.numeric = 0;
+    set_numeric_mode(app, 0);
+    clear_composition_state(app, true);
+    set_rime_chinese_option(app);
+    if (app->width > 0) osk_layout(&app->osk, app->width, app->height);
     hide_keyboard(app);
 }
 
@@ -1351,10 +1513,29 @@ static void im_surrounding_text(void *data, struct zwp_input_method_v2 *im,
 {
     (void)im;
     OskApp *app = data;
-    snprintf(app->im_surrounding, sizeof(app->im_surrounding), "%s",
-             text ? text : "");
-    app->im_cursor = cursor;
-    app->im_anchor = anchor;
+    const char *src = text ? text : "";
+    size_t total = strlen(src);
+    size_t cur = cursor <= total ? cursor : total;
+    size_t anc = anchor <= total ? anchor : total;
+    size_t cap = sizeof(app->im_surrounding) - 1;
+    app->im_cursor = (uint32_t)cur;
+    app->im_anchor = (uint32_t)anc;
+    if (total <= cap) {
+        memcpy(app->im_surrounding, src, total + 1);
+        app->im_mirror_cursor = (uint32_t)cur;
+    } else {
+        /* Keep the tail of the prefix ending at the cursor so UTF-8
+         * backspace still sees the correct characters without corrupting
+         * cursor byte offsets. */
+        size_t keep = cur < cap ? cur : cap;
+        size_t start = cur - keep;
+        while (start < cur && ((unsigned char)src[start] & 0xC0) == 0x80)
+            start++;
+        size_t n = cur - start;
+        memcpy(app->im_surrounding, src + start, n);
+        app->im_surrounding[n] = 0;
+        app->im_mirror_cursor = (uint32_t)n;
+    }
     app->im_has_surrounding = true;
 }
 
@@ -1372,19 +1553,7 @@ static void im_content_type(void *data, struct zwp_input_method_v2 *im,
     OskApp *app = data;
     app->im_purpose = purpose;
     int numeric = purpose_numeric(purpose) ? 1 : 0;
-    if (app->osk.numeric == numeric) return;
-    app->osk.numeric = numeric;
-    if (numeric) {
-        app->osk.preedit[0] = 0;
-        app->osk.candidate_count = 0;
-        app->osk.candidate_mode = false;
-        app->osk.candidate_focus = 0;
-        app->osk.layer = 0;
-    }
-    if (app->width > 0) {
-        osk_layout(&app->osk, app->width, app->height);
-        app->osk.focus = 0;
-    }
+    set_numeric_mode(app, numeric);
     if (app->visible) {
         apply_input_region(app);
         redraw(app);
@@ -1403,6 +1572,11 @@ static void im_unavailable(void *data, struct zwp_input_method_v2 *im)
     (void)im;
     OskApp *app = data;
     app->im_active = false;
+    app->im_purpose = 0;
+    set_numeric_mode(app, 0);
+    clear_composition_state(app, true);
+    set_rime_chinese_option(app);
+    if (app->width > 0) osk_layout(&app->osk, app->width, app->height);
     hide_keyboard(app);
 }
 
@@ -1430,37 +1604,102 @@ static void registry_global(void *data, struct wl_registry *reg, uint32_t name,
 {
     OskApp *app = data;
     if (!strcmp(interface, wl_compositor_interface.name)) {
+        if (app->compositor) return;
+        uint32_t bound = version < 4 ? version : 4;
         app->compositor = wl_registry_bind(reg, name, &wl_compositor_interface,
-                                           version < 4 ? version : 4);
+                                           bound);
+        app->compositor_version = bound;
     } else if (!strcmp(interface, wl_shm_interface.name)) {
+        if (app->shm) return;
         app->shm = wl_registry_bind(reg, name, &wl_shm_interface, 1);
         wl_shm_add_listener(app->shm, &shm_listener, app);
     } else if (!strcmp(interface, wl_seat_interface.name)) {
-        app->seat = wl_registry_bind(reg, name, &wl_seat_interface, 5);
+        if (app->seat) return;
+        uint32_t bound = version < 5 ? version : 5;
+        app->seat = wl_registry_bind(reg, name, &wl_seat_interface, bound);
         wl_seat_add_listener(app->seat, &seat_listener, app);
         ensure_input_method(app);
     } else if (!strcmp(interface, wl_output_interface.name)) {
-        app->output = wl_registry_bind(reg, name, &wl_output_interface, 2);
-        wl_output_add_listener(app->output, &output_listener, app);
+        if (app->output_count >= MAX_OUTPUTS) return;
+        uint32_t bound = version < 2 ? version : 2;
+        struct wl_output *obj = wl_registry_bind(reg, name,
+                                                 &wl_output_interface, bound);
+        if (!obj) return;
+        OutputInfo *o = &app->outputs[app->output_count++];
+        memset(o, 0, sizeof(*o));
+        o->obj = obj;
+        o->name = name;
+        o->version = bound;
+        wl_output_add_listener(obj, &output_listener, app);
+        if (app->output_count == 1) apply_primary_output(app);
     } else if (!strcmp(interface, zwlr_layer_shell_v1_interface.name)) {
+        if (app->layer_shell) return;
         app->layer_shell = wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface,
                                             version < 2 ? version : 2);
     } else if (!strcmp(interface, wp_viewporter_interface.name)) {
+        if (app->viewporter) return;
         app->viewporter = wl_registry_bind(reg, name, &wp_viewporter_interface, 1);
     } else if (!strcmp(interface, wp_fractional_scale_manager_v1_interface.name)) {
+        if (app->fractional_scale_mgr) return;
         app->fractional_scale_mgr = wl_registry_bind(reg, name,
             &wp_fractional_scale_manager_v1_interface, 1);
     } else if (!strcmp(interface, zwp_input_method_manager_v2_interface.name)) {
+        if (app->im_manager) return;
         app->im_manager = wl_registry_bind(reg, name,
                                            &zwp_input_method_manager_v2_interface, 1);
         ensure_input_method(app);
     }
 }
+static void destroy_output_proxy(OutputInfo *o)
+{
+    if (!o || !o->obj) return;
+    if (o->version >= 3) wl_output_release(o->obj);
+    else wl_output_destroy(o->obj);
+    o->obj = NULL;
+}
+
 static void registry_remove(void *data, struct wl_registry *reg, uint32_t name)
-{ (void)data; (void)reg; (void)name; }
+{
+    (void)reg;
+    OskApp *app = data;
+    int idx = -1;
+    for (int i = 0; i < app->output_count; i++) {
+        if (app->outputs[i].name == name) { idx = i; break; }
+    }
+    if (idx < 0) return;
+    bool was_primary = idx == 0;
+    destroy_output_proxy(&app->outputs[idx]);
+    for (int i = idx; i < app->output_count - 1; i++)
+        app->outputs[i] = app->outputs[i + 1];
+    app->output_count--;
+    if (was_primary) {
+        apply_primary_output(app);
+        if (app->surface) {
+            destroy_surface(app);
+            ensure_surface(app);
+        }
+    }
+}
 static const struct wl_registry_listener registry_listener = {
     registry_global, registry_remove
 };
+
+static void on_stop_signal(int sig)
+{
+    (void)sig;
+    g_signal_stop = 1;
+}
+
+static void install_signal_handlers(void)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_stop_signal;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGHUP, &sa, NULL);
+}
 
 static int create_socket(OskApp *app)
 {
@@ -1485,9 +1724,12 @@ static int create_socket(OskApp *app)
 int main(void)
 {
     ensure_wayland_display();
+    install_signal_handlers();
     OskApp *app = &g_app;
     memset(app, 0, sizeof(*app));
     app->view_scale = 1.0;
+    app->socket_fd = -1;
+    app->pointer_key = -1;
     signal(SIGPIPE, SIG_IGN);
     app->running = true;
     app->osk.focus = 0;
@@ -1495,10 +1737,12 @@ int main(void)
     app->output_w = 1280;
     app->output_h = 720;
     osk_config_load(&g_cfg);
-    g_cfg_mtime = config_mtime();
+    config_mtime(&g_cfg_mtime);
     osk_apply_config(app, true);
-    if (!getenv("ARMDECK_OSK_DISABLE_RIME"))
+    if (!getenv("ARMDECK_OSK_DISABLE_RIME")) {
         app->osk.rime_ready = osk_rime_init(&app->osk.rime);
+        if (app->osk.rime_ready) set_rime_chinese_option(app);
+    }
     if (getenv("ARMDECK_OSK_RIME_TEST")) {
         fprintf(stderr, "rime_ready=%d\n", app->osk.rime_ready);
         if (app->osk.rime_ready) osk_rime_selftest(&app->osk.rime);
@@ -1534,10 +1778,14 @@ int main(void)
     atexit(mark_hidden_on_exit);
     app->visible = false;
     write_visible_state(app);
-    create_socket(app);
+    if (create_socket(app) != 0) {
+        fprintf(stderr, "armdeck-osk: warning: control socket unavailable; "
+                        "continuing without socket commands\n");
+        app->socket_fd = -1;
+    }
     wl_display_flush(app->display);
 
-    while (app->running) {
+    while (app->running && !g_signal_stop) {
         struct pollfd fds[2 + 16];
         int nfds = 0;
         fds[nfds].fd = wl_display_get_fd(app->display);
@@ -1559,7 +1807,14 @@ int main(void)
         int timeout = app->anim_active ? (1000 / hz) : 1000;
         if (timeout < 1) timeout = 1;
         int pr = poll(fds, (nfds_t)nfds, timeout);
-        if (pr < 0) { if (errno == EINTR) continue; break; }
+        if (pr < 0) {
+            if (errno == EINTR) {
+                if (g_signal_stop) break;
+                continue;
+            }
+            break;
+        }
+        if (g_signal_stop) break;
         reload_config(app, false);
         anim_tick(app);
         if (fds[0].revents & POLLIN) {
@@ -1576,6 +1831,8 @@ int main(void)
         }
         if (app->display) wl_display_flush(app->display);
     }
+    app->visible = false;
+    write_visible_state(app);
     if (app->osk.rime_ready) osk_rime_fini(&app->osk.rime);
     if (app->display) wl_display_disconnect(app->display);
     return 0;

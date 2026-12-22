@@ -75,11 +75,17 @@ static int parse_bool(const char *v)
 /* Accept RRGGBB or AARRGGBB. A zero value means "not overridden". */
 static uint32_t parse_color(const char *v)
 {
+    if (!v) return 0;
+    if (*v == '#') v++;
+    size_t len = strlen(v);
+    if (len != 6 && len != 8) return 0;
+    for (size_t i = 0; i < len; i++)
+        if (!isxdigit((unsigned char)v[i])) return 0;
+    errno = 0;
     char *end = NULL;
-    while (*v == '#') v++;
     unsigned long val = strtoul(v, &end, 16);
-    if (end == v || *end) return 0;
-    if (strlen(v) <= 6) return 0xFF000000u | (uint32_t)val;
+    if (errno == ERANGE || !end || *end || (size_t)(end - v) != len) return 0;
+    if (len == 6) return 0xFF000000u | (uint32_t)val;
     return (uint32_t)val;
 }
 
@@ -145,8 +151,8 @@ void osk_config_load(OskConfig *cfg)
     cfg->radius = clamp_int(cfg->radius, 0, 24);
     cfg->split_gap = clamp_int(cfg->split_gap, 0, 40);
     if (cfg->mode != OSK_MODE_FLOATING) cfg->mode = OSK_MODE_DOCKED;
-    cfg->float_x = clamp_int(cfg->float_x, 0, 90);
-    cfg->float_y = clamp_int(cfg->float_y, 0, 90);
+    cfg->float_x = clamp_int(cfg->float_x, 0, 70);
+    cfg->float_y = clamp_int(cfg->float_y, 0, 80);
     cfg->float_w = clamp_int(cfg->float_w, 30, 100);
     cfg->float_h = clamp_int(cfg->float_h, 20, 70);
     if (cfg->float_x + cfg->float_w > 100) cfg->float_w = 100 - cfg->float_x;

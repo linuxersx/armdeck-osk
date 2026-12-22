@@ -21,7 +21,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "osk_runtime.h"
+
 #define MAX_DEVICES 16
+#define SCAN_MAX_EVENTS 128
 #define LONG_BITS (sizeof(unsigned long) * 8)
 #define DELETE_LONG_MS 600
 #define STICK_DEADZONE 12000
@@ -41,22 +44,26 @@ typedef struct {
     bool grabbed;
     int family;
     int rt_threshold;
+    unsigned char keys_down[(KEY_MAX + 8) / 8];
+    int keys_down_count;
+    bool guide_down;
+    bool select_down;
+    bool toggle_latched;
+    bool delete_down;
+    uint32_t delete_at;
+    bool rt_down;
+    int hat_x, hat_y;
+    int stick_x, stick_y;
+    int axis_dir;
+    uint32_t axis_next;
 } Device;
 
 static Device g_dev[MAX_DEVICES];
 static int g_dev_count;
-static bool g_guide_down, g_select_down, g_toggle_latched;
 static bool g_grab_held;
 static bool g_wait_visible_clear;
 static uint32_t g_wait_clear_until;
 static bool g_settings_active;
-static bool g_delete_down;
-static uint32_t g_delete_at;
-static bool g_rt_down;
-static int g_hat_x, g_hat_y;
-static int g_stick_x, g_stick_y;
-static int g_axis_dir;
-static uint32_t g_axis_next;
 static int g_reported_family = -1;
 static uint32_t g_pad_next;
 static int g_inotify_fd = -1;
@@ -73,15 +80,11 @@ typedef struct {
     char path[64];
     ino_t ino;
 } IgnoredNode;
-static IgnoredNode g_ignored[32];
+static IgnoredNode *g_ignored;
 static int g_ignored_count;
+static int g_ignored_cap;
 
-/* Currently pressed keys.  Used to defer EVIOCGRAB when the keyboard becomes
- * visible while the triggering button is still physically held: if we grab
- * mid-press, the release is delivered only to us and SDL (which saw the
- * press) keeps the button latched down, ignoring the next press. */
-static unsigned char g_keys_down[(KEY_MAX + 8) / 8];
-static int g_keys_down_count;
+enum { DIR_NONE = 0, DIR_UP, DIR_DOWN, DIR_LEFT, DIR_RIGHT };
 
 static bool ignored_match(const char *path, ino_t ino)
 {
@@ -100,12 +103,17 @@ static void ignored_add(const char *path, ino_t ino)
             return;
         }
     }
-    if (g_ignored_count < (int)(sizeof(g_ignored) / sizeof(g_ignored[0]))) {
-        snprintf(g_ignored[g_ignored_count].path,
-                 sizeof(g_ignored[g_ignored_count].path), "%s", path);
-        g_ignored[g_ignored_count].ino = ino;
-        g_ignored_count++;
+    if (g_ignored_count >= g_ignored_cap) {
+        int newcap = g_ignored_cap ? g_ignored_cap * 2 : 32;
+        IgnoredNode *n = realloc(g_ignored, (size_t)newcap * sizeof(*n));
+        if (!n) return;
+        g_ignored = n;
+        g_ignored_cap = newcap;
     }
+    snprintf(g_ignored[g_ignored_count].path,
+             sizeof(g_ignored[g_ignored_count].path), "%s", path);
+    g_ignored[g_ignored_count].ino = ino;
+    g_ignored_count++;
 }
 
 static void inotify_init_watch(void)
@@ -126,8 +134,6 @@ static void inotify_drain(void)
     while (read(g_inotify_fd, buf, sizeof(buf)) > 0) {}
     g_rescan = true;
 }
-
-enum { DIR_NONE = 0, DIR_UP, DIR_DOWN, DIR_LEFT, DIR_RIGHT };
 
 static uint32_t now_ms(void)
 {
@@ -175,7 +181,7 @@ static bool is_gamepad(int fd)
 
 static void scan(void)
 {
-    for (int i = 0; i < 32 && g_dev_count < MAX_DEVICES; i++) {
+    for (int i = 0; i < SCAN_MAX_EVENTS && g_dev_count < MAX_DEVICES; i++) {
         char path[64];
         snprintf(path, sizeof(path), "/dev/input/event%d", i);
         bool exists = false;
@@ -192,14 +198,16 @@ static void scan(void)
             ignored_add(path, st.st_ino);
             continue;
         }
-        g_dev[g_dev_count].fd = fd;
-        snprintf(g_dev[g_dev_count].path, sizeof(g_dev[g_dev_count].path), "%s", path);
-        g_dev[g_dev_count].grabbed = false;
-        g_dev[g_dev_count].family = detect_family(fd);
-        g_dev[g_dev_count].rt_threshold = 12000;
+        Device *d = &g_dev[g_dev_count];
+        memset(d, 0, sizeof(*d));
+        d->fd = fd;
+        snprintf(d->path, sizeof(d->path), "%s", path);
+        d->grabbed = false;
+        d->family = detect_family(fd);
+        d->rt_threshold = 12000;
         struct input_absinfo ai;
         if (ioctl(fd, EVIOCGABS(ABS_RZ), &ai) == 0 && ai.maximum > 0)
-            g_dev[g_dev_count].rt_threshold = ai.maximum / 2;
+            d->rt_threshold = ai.maximum / 2;
         g_dev_count++;
     }
 }
@@ -222,17 +230,29 @@ static void ensure_wayland_display(void)
 
 static void runtime_path(const char *suffix, char *out, size_t n)
 {
-    const char *runtime = getenv("XDG_RUNTIME_DIR");
-    const char *wd = getenv("WAYLAND_DISPLAY");
-    char safe[96] = "default";
-    if (wd && *wd) {
-        size_t j = 0;
-        for (const char *p = wd; *p && j + 1 < sizeof(safe); p++)
-            safe[j++] = (*p == '/' || *p == ' ') ? '_' : *p;
-        safe[j] = 0;
+    osk_rt_path(suffix, out, n);
+}
+
+static bool pid_alive_named(long pid, const char *exe_name)
+{
+    if (pid <= 1) return false;
+    errno = 0;
+    int rc = kill((pid_t)pid, 0);
+    if (rc != 0 && errno != EPERM) return false;
+    char proc[64];
+    snprintf(proc, sizeof(proc), "/proc/%ld/cmdline", pid);
+    FILE *c = fopen(proc, "r");
+    if (c) {
+        char cmd[512];
+        size_t n = fread(cmd, 1, sizeof(cmd) - 1, c);
+        fclose(c);
+        cmd[n] = 0;
+        if (n == 0) return false; /* zombie or vanished */
+        const char *base = strrchr(cmd, '/');
+        base = base ? base + 1 : cmd;
+        if (strcmp(base, exe_name) != 0) return false; /* PID reused */
     }
-    snprintf(out, n, "%s/armdeck-osk/osk-%s.%s",
-             runtime && *runtime ? runtime : "/tmp", safe, suffix);
+    return true;
 }
 
 static bool settings_active(const char *path)
@@ -240,9 +260,9 @@ static bool settings_active(const char *path)
     FILE *f = fopen(path, "r");
     if (!f) return false;
     long pid = 0;
-    if (fscanf(f, "%ld", &pid) != 1) pid = 0;
+    int rc = fscanf(f, "%ld", &pid);
     fclose(f);
-    if (pid > 1 && kill((pid_t)pid, 0) != 0 && errno == ESRCH) {
+    if (rc != 1 || !pid_alive_named(pid, "armdeck-osk-settings")) {
         unlink(path);
         return false;
     }
@@ -258,7 +278,16 @@ static bool keyboard_visible(void)
     char c = 0;
     if (fread(&c, 1, 1, f) != 1) c = 0;
     fclose(f);
-    return c == '1';
+    if (c != '1') return false;
+    char pid_path[600];
+    runtime_path("pid", pid_path, sizeof(pid_path));
+    FILE *pf = fopen(pid_path, "r");
+    if (!pf) return false;
+    long pid = 0;
+    int rc = fscanf(pf, "%ld", &pid);
+    fclose(pf);
+    if (rc != 1 || !pid_alive_named(pid, "armdeck-osk")) return false;
+    return true;
 }
 
 static void log_cmd(const char *cmd)
@@ -294,6 +323,33 @@ static void remove_device(int idx)
     if (idx < 0 || idx >= g_dev_count) return;
     if (g_dev[idx].fd >= 0) close(g_dev[idx].fd);
     g_dev[idx] = g_dev[--g_dev_count];
+    memset(&g_dev[g_dev_count], 0, sizeof(g_dev[g_dev_count]));
+}
+
+static int total_keys_down(void)
+{
+    int total = 0;
+    for (int i = 0; i < g_dev_count; i++)
+        total += g_dev[i].keys_down_count;
+    return total;
+}
+
+static void reset_device_activity(Device *d)
+{
+    d->hat_x = 0;
+    d->hat_y = 0;
+    d->stick_x = 0;
+    d->stick_y = 0;
+    d->axis_dir = DIR_NONE;
+    d->axis_next = 0;
+    d->delete_down = false;
+    d->delete_at = 0;
+    d->rt_down = false;
+}
+
+static void reset_all_activity(void)
+{
+    for (int i = 0; i < g_dev_count; i++) reset_device_activity(&g_dev[i]);
 }
 
 static void grab_all(bool grab)
@@ -323,8 +379,9 @@ static void sync_grab(bool file_visible)
             return;
         }
     }
+    if (!file_visible) reset_all_activity();
     if (file_visible != g_grab_held) {
-        if (file_visible && g_keys_down_count > 0)
+        if (file_visible && total_keys_down() > 0)
             return;
         grab_all(file_visible);
         g_grab_held = file_visible;
@@ -375,19 +432,19 @@ static int delete_code_for_family(int family)
     return BTN_WEST;
 }
 
-static int axis_direction(void)
+static int axis_direction(const Device *d)
 {
-    if (g_hat_x < 0) return DIR_LEFT;
-    if (g_hat_x > 0) return DIR_RIGHT;
-    if (g_hat_y < 0) return DIR_UP;
-    if (g_hat_y > 0) return DIR_DOWN;
+    if (d->hat_x < 0) return DIR_LEFT;
+    if (d->hat_x > 0) return DIR_RIGHT;
+    if (d->hat_y < 0) return DIR_UP;
+    if (d->hat_y > 0) return DIR_DOWN;
 
-    int ax = g_stick_x < 0 ? -g_stick_x : g_stick_x;
-    int ay = g_stick_y < 0 ? -g_stick_y : g_stick_y;
+    int ax = d->stick_x < 0 ? -d->stick_x : d->stick_x;
+    int ay = d->stick_y < 0 ? -d->stick_y : d->stick_y;
     if (ax > STICK_DEADZONE && ax >= ay)
-        return g_stick_x < 0 ? DIR_LEFT : DIR_RIGHT;
+        return d->stick_x < 0 ? DIR_LEFT : DIR_RIGHT;
     if (ay > STICK_DEADZONE)
-        return g_stick_y < 0 ? DIR_UP : DIR_DOWN;
+        return d->stick_y < 0 ? DIR_UP : DIR_DOWN;
     return DIR_NONE;
 }
 
@@ -434,71 +491,77 @@ static void report_family(bool force)
 
 static void axis_tick(void)
 {
-    if (g_settings_active || !keyboard_visible() || !g_grab_held) {
-        g_axis_dir = DIR_NONE;
-        return;
-    }
-    int dir = axis_direction();
+    bool blocked = g_settings_active || !keyboard_visible() || !g_grab_held;
     uint32_t now = now_ms();
-    if (dir == DIR_NONE) {
-        g_axis_dir = DIR_NONE;
-        return;
-    }
-    if (dir != g_axis_dir) {
-        g_axis_dir = dir;
-        send_cmd(dir_cmd(dir));
-        g_axis_next = now + REPEAT_FIRST_MS;
-    } else if ((int32_t)(now - g_axis_next) >= 0) {
-        send_cmd(dir_cmd(dir));
-        g_axis_next = now + REPEAT_MS;
-    }
-}
-
-static void handle_abs(const struct input_event *ev, int rt_threshold)
-{
-    if (ev->code == ABS_HAT0X) g_hat_x = ev->value;
-    else if (ev->code == ABS_HAT0Y) g_hat_y = ev->value;
-    else if (ev->code == ABS_X) g_stick_x = ev->value;
-    else if (ev->code == ABS_Y) g_stick_y = ev->value;
-    else if (ev->code == ABS_RZ) {
-        if (rt_threshold < 1) rt_threshold = 12000;
-        if (ev->value >= rt_threshold && !g_rt_down) {
-            g_rt_down = true;
-            if (!g_settings_active && keyboard_visible()) send_cmd("enter");
-        } else if (ev->value < rt_threshold / 2) {
-            g_rt_down = false;
+    for (int i = 0; i < g_dev_count; i++) {
+        Device *d = &g_dev[i];
+        if (blocked) {
+            d->axis_dir = DIR_NONE;
+            continue;
+        }
+        int dir = axis_direction(d);
+        if (dir == DIR_NONE) {
+            d->axis_dir = DIR_NONE;
+            continue;
+        }
+        if (dir != d->axis_dir) {
+            d->axis_dir = dir;
+            send_cmd(dir_cmd(dir));
+            d->axis_next = now + REPEAT_FIRST_MS;
+        } else if ((int32_t)(now - d->axis_next) >= 0) {
+            send_cmd(dir_cmd(dir));
+            d->axis_next = now + REPEAT_MS;
         }
     }
 }
 
-static void handle_key(const struct input_event *ev, int family)
+static void handle_abs(Device *d, const struct input_event *ev)
+{
+    if (ev->code == ABS_HAT0X) d->hat_x = ev->value;
+    else if (ev->code == ABS_HAT0Y) d->hat_y = ev->value;
+    else if (ev->code == ABS_X) d->stick_x = ev->value;
+    else if (ev->code == ABS_Y) d->stick_y = ev->value;
+    else if (ev->code == ABS_RZ) {
+        int rt_threshold = d->rt_threshold;
+        if (rt_threshold < 1) rt_threshold = 12000;
+        if (ev->value >= rt_threshold && !d->rt_down) {
+            d->rt_down = true;
+            if (!g_settings_active && keyboard_visible()) send_cmd("enter");
+        } else if (ev->value < rt_threshold / 2) {
+            d->rt_down = false;
+        }
+    }
+}
+
+static void handle_key(Device *d, const struct input_event *ev)
 {
     if (ev->code == BTN_MODE || ev->code == KEY_HOME) {
-        if (ev->value == 1) g_guide_down = true;
-        else if (ev->value == 0) { g_guide_down = false; g_toggle_latched = false; }
+        if (ev->value == 1) d->guide_down = true;
+        else if (ev->value == 0) { d->guide_down = false; d->toggle_latched = false; }
         return;
     }
     if (ev->code == BTN_SELECT) {
-        if (ev->value == 1) g_select_down = true;
-        else if (ev->value == 0) { g_select_down = false; g_toggle_latched = false; }
+        if (ev->value == 1) d->select_down = true;
+        else if (ev->value == 0) { d->select_down = false; d->toggle_latched = false; }
     }
     if (g_settings_active) return;
     if (!keyboard_visible()) {
-        if (g_guide_down && g_select_down && !g_toggle_latched) {
-            g_toggle_latched = true;
+        if (d->guide_down && d->select_down && !d->toggle_latched) {
+            d->toggle_latched = true;
             send_cmd("toggle");
         }
         return;
     }
 
+    int family = d->family;
     int delete_code = delete_code_for_family(family);
     if (ev->code == delete_code) {
         if (ev->value == 1) {
-            g_delete_down = true;
-            g_delete_at = now_ms();
-        } else if (ev->value == 0 && g_delete_down) {
-            g_delete_down = false;
-            uint32_t held = now_ms() - g_delete_at;
+            d->delete_down = true;
+            d->delete_at = now_ms();
+        } else if (ev->value == 0 && d->delete_down) {
+            d->delete_down = false;
+            uint32_t held = now_ms() - d->delete_at;
             send_cmd(held >= DELETE_LONG_MS ? "clear" : "backspace");
         }
         return;
@@ -533,25 +596,24 @@ static void handle_key(const struct input_event *ev, int family)
     }
 }
 
-static void track_key(const struct input_event *ev)
+static void track_key(Device *d, const struct input_event *ev)
 {
     if (ev->code > KEY_MAX) return;
     unsigned char mask = (unsigned char)(1u << (ev->code & 7));
-    unsigned char *b = &g_keys_down[ev->code >> 3];
+    unsigned char *b = &d->keys_down[ev->code >> 3];
     if (ev->value == 1) {
-        if (!(*b & mask)) { *b |= mask; g_keys_down_count++; }
+        if (!(*b & mask)) { *b |= mask; d->keys_down_count++; }
     } else if (ev->value == 0) {
-        if (*b & mask) { *b &= ~mask; g_keys_down_count--; }
+        if (*b & mask) { *b &= ~mask; d->keys_down_count--; }
     }
 }
 
-static void handle_event(const struct input_event *ev, int family,
-                         int rt_threshold)
+static void handle_event(Device *d, const struct input_event *ev)
 {
-    if (ev->type == EV_ABS) handle_abs(ev, rt_threshold);
+    if (ev->type == EV_ABS) handle_abs(d, ev);
     else if (ev->type == EV_KEY) {
-        track_key(ev);
-        handle_key(ev, family);
+        track_key(d, ev);
+        handle_key(d, ev);
     }
 }
 
@@ -579,10 +641,15 @@ int main(void)
     g_last_scan_ms = now_ms();
     g_rescan = false;
     char settings_flag[700];
+    char legacy_settings_flag[700];
     runtime_path("settings.active", settings_flag, sizeof(settings_flag));
+    osk_rt_legacy_path("settings.active", legacy_settings_flag,
+                       sizeof(legacy_settings_flag));
 
     while (!g_stop) {
-        g_settings_active = settings_active(settings_flag);
+        bool s1 = settings_active(settings_flag);
+        bool s2 = settings_active(legacy_settings_flag);
+        g_settings_active = s1 || s2;
         bool vis = keyboard_visible() && !g_settings_active;
         sync_grab(vis);
 
@@ -608,10 +675,13 @@ int main(void)
          * repeat deadline instead of adding a 50 ms poll-timeout jitter. */
         int timeout = 50;
         uint32_t now = now_ms();
-        if (vis && g_axis_dir != DIR_NONE) {
-            int32_t rem = (int32_t)(g_axis_next - now);
-            if (rem < 1) rem = 1;
-            if (rem < timeout) timeout = rem;
+        if (vis) {
+            for (int i = 0; i < g_dev_count; i++) {
+                if (g_dev[i].axis_dir == DIR_NONE) continue;
+                int32_t rem = (int32_t)(g_dev[i].axis_next - now);
+                if (rem < 1) rem = 1;
+                if (rem < timeout) timeout = rem;
+            }
         }
         int pr = poll(fds, (nfds_t)n, timeout);
         if (pr > 0) {
@@ -622,23 +692,17 @@ int main(void)
                     continue;
                 bool dead = (fds[i].revents & (POLLHUP | POLLERR | POLLNVAL)) != 0;
                 int di = device_index_for_fd(fds[i].fd);
-                int family = di >= 0 ? g_dev[di].family : FAMILY_GENERIC;
-                int rt_threshold = di >= 0 ? g_dev[di].rt_threshold : 12000;
+                if (di < 0) continue;
                 if (fds[i].revents & POLLIN) {
                     struct input_event ev;
                     ssize_t r;
                     while ((r = read(fds[i].fd, &ev, sizeof(ev))) == (ssize_t)sizeof(ev))
-                        handle_event(&ev, family, rt_threshold);
+                        handle_event(&g_dev[di], &ev);
                     if (r < 0 && (errno == ENODEV || errno == EBADF)) dead = true;
                 }
-                if (dead) {
-                    for (int j = 0; j < g_dev_count; j++) {
-                        if (g_dev[j].fd == fds[i].fd) {
-                            remove_device(j);
-                            g_rescan = true;
-                            break;
-                        }
-                    }
+                if (dead && di < g_dev_count && g_dev[di].fd == fds[i].fd) {
+                    remove_device(di);
+                    g_rescan = true;
                 }
             }
         }
@@ -670,5 +734,7 @@ int main(void)
     for (int i = 0; i < g_dev_count; i++)
         if (g_dev[i].fd >= 0) close(g_dev[i].fd);
     if (g_inotify_fd >= 0) close(g_inotify_fd);
+    if (lock_fd >= 0) close(lock_fd);
+    free(g_ignored);
     return 0;
 }

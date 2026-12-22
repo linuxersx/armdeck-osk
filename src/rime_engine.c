@@ -25,11 +25,24 @@ bool osk_rime_init(OskRime *rime)
     if (!rime->lib) rime->lib = dlopen("librime.so", RTLD_NOW | RTLD_LOCAL);
     if (!rime->lib) return false;
     RimeGetApiFn get_api = (RimeGetApiFn)dlsym(rime->lib, "rime_get_api");
-    if (!get_api) return false;
+    if (!get_api) {
+        dlclose(rime->lib);
+        memset(rime, 0, sizeof(*rime));
+        return false;
+    }
     rime->api = get_api();
-    if (!rime->api) return false;
+    if (!rime->api) {
+        dlclose(rime->lib);
+        memset(rime, 0, sizeof(*rime));
+        return false;
+    }
     RimeApi *api = api_of(rime);
-    if (!api->data_size || !api->initialize || !api->create_session) return false;
+    if (!api->data_size || !api->setup || !api->initialize ||
+        !api->create_session) {
+        dlclose(rime->lib);
+        memset(rime, 0, sizeof(*rime));
+        return false;
+    }
 
     const char *override = getenv("TAIJI_RIME_USER_DIR");
     const char *home = getenv("HOME");
@@ -52,8 +65,9 @@ bool osk_rime_init(OskRime *rime)
         while ((de = readdir(bd)) != NULL) {
             const char *n = de->d_name;
             size_t nl = strlen(n);
-            if (nl < 4 || (strcmp(n + nl - 4, ".bin") != 0 &&
-                           strcmp(n + nl - 5, ".yaml") != 0))
+            bool is_bin = nl >= 4 && strcmp(n + nl - 4, ".bin") == 0;
+            bool is_yaml = nl >= 5 && strcmp(n + nl - 5, ".yaml") == 0;
+            if (!is_bin && !is_yaml)
                 continue;
             char src[1200], dst[1200];
             snprintf(src, sizeof(src), "/usr/share/rime-data/build/%s", n);
@@ -84,7 +98,13 @@ bool osk_rime_init(OskRime *rime)
     traits.user_data_dir = userdir;
     traits.prebuilt_data_dir = "/usr/share/rime-data/build";
     snprintf(tmp, sizeof(tmp), "%s/build", userdir);
-    traits.staging_dir = strdup(tmp);
+    char *staging = strdup(tmp);
+    if (!staging) {
+        dlclose(rime->lib);
+        memset(rime, 0, sizeof(*rime));
+        return false;
+    }
+    traits.staging_dir = staging;
     traits.distribution_name = "Taiji OSK";
     traits.distribution_code_name = "armdeck-osk";
     traits.distribution_version = "1.0.0";
@@ -96,7 +116,14 @@ bool osk_rime_init(OskRime *rime)
         if (api->join_maintenance_thread) api->join_maintenance_thread();
     }
     rime->session = api->create_session();
-    if (!rime->session) return false;
+    if (!rime->session) {
+        if (api->finalize) api->finalize();
+        free(staging);
+        dlclose(rime->lib);
+        memset(rime, 0, sizeof(*rime));
+        return false;
+    }
+    free(staging);
     if (api->set_option) api->set_option(rime->session, "ascii_mode", False);
     rime->ready = true;
     return true;

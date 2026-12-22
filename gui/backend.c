@@ -617,6 +617,7 @@ bool backend_init(Backend *b, int width, int height, BackendInputCb cb, void *us
     SDL_SetHint(SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS, "0");
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_AUDIO | SDL_INIT_EVENTS) != 0) {
         fprintf(stderr, "[armdeck-osk] SDL_Init failed: %s\n", SDL_GetError());
+        backend_shutdown(b);
         return false;
     }
     SDL_StopTextInput();
@@ -636,6 +637,7 @@ bool backend_init(Backend *b, int width, int height, BackendInputCb cb, void *us
                                  SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_SHOWN);
     if (!b->window) {
         fprintf(stderr, "[armdeck-osk] SDL_CreateWindow failed: %s\n", SDL_GetError());
+        backend_shutdown(b);
         return false;
     }
     {
@@ -657,6 +659,7 @@ bool backend_init(Backend *b, int width, int height, BackendInputCb cb, void *us
     }
     if (!b->renderer) {
         fprintf(stderr, "[armdeck-osk] SDL_CreateRenderer failed: %s\n", SDL_GetError());
+        backend_shutdown(b);
         return false;
     }
     {
@@ -680,12 +683,16 @@ bool backend_init(Backend *b, int width, int height, BackendInputCb cb, void *us
                                    SDL_TEXTUREACCESS_STREAMING, b->width, b->height);
     if (!b->texture) {
         fprintf(stderr, "[armdeck-osk] SDL_CreateTexture failed: %s\n", SDL_GetError());
+        backend_shutdown(b);
         return false;
     }
 
     size_t fb_bytes = (size_t)b->width * (size_t)b->height * 4u;
     b->framebuffer = (uint32_t *)malloc(fb_bytes);
-    if (!b->framebuffer) return false;
+    if (!b->framebuffer) {
+        backend_shutdown(b);
+        return false;
+    }
     memset(b->framebuffer, 0, fb_bytes);
 
     lv_init();
@@ -890,11 +897,15 @@ void backend_shutdown(Backend *b)
 
 bool backend_save_bmp(Backend *b, const char *path)
 {
+    if (!b || !b->framebuffer || !path || b->width <= 0 || b->height <= 0)
+        return false;
     FILE *f = fopen(path, "wb");
     if (!f) return false;
     int row = b->width * 3;
     int pad = (4 - (row % 4)) % 4;
-    int size = 54 + (row + pad) * b->height;
+    long long total = 54LL + (long long)(row + pad) * (long long)b->height;
+    if (total > 0x7FFFFFFFLL) { fclose(f); return false; }
+    int size = (int)total;
     unsigned char hdr[54] = {0};
     hdr[0] = 'B'; hdr[1] = 'M';
     hdr[2] = (unsigned char)(size); hdr[3] = (unsigned char)(size >> 8);
@@ -910,19 +921,24 @@ bool backend_save_bmp(Backend *b, const char *path)
     hdr[35] = (unsigned char)(((row + pad) * b->height) >> 8);
     hdr[36] = (unsigned char)(((row + pad) * b->height) >> 16);
     hdr[37] = (unsigned char)(((row + pad) * b->height) >> 24);
-    fwrite(hdr, 1, 54, f);
+    bool ok = fwrite(hdr, 1, sizeof(hdr), f) == sizeof(hdr);
     unsigned char *line = malloc((size_t)row + 4);
+    if (!line) {
+        fclose(f);
+        return false;
+    }
     memset(line, 0, (size_t)row + 4);
-    for (int y = b->height - 1; y >= 0; y--) {
+    for (int y = b->height - 1; y >= 0 && ok; y--) {
         for (int x = 0; x < b->width; x++) {
             uint32_t c = b->framebuffer[y * b->width + x];
             line[x * 3 + 0] = (unsigned char)(c & 0xFF);
             line[x * 3 + 1] = (unsigned char)((c >> 8) & 0xFF);
             line[x * 3 + 2] = (unsigned char)((c >> 16) & 0xFF);
         }
-        fwrite(line, 1, (size_t)row + pad, f);
+        if (fwrite(line, 1, (size_t)row + pad, f) != (size_t)row + pad)
+            ok = false;
     }
     free(line);
-    fclose(f);
-    return true;
+    if (fclose(f) != 0) ok = false;
+    return ok;
 }

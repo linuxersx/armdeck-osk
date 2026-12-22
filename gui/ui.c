@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #define _GNU_SOURCE
 #include "ui.h"
+#include "osk_runtime.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,6 +11,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -38,6 +41,7 @@ typedef struct {
     int field;
     int value;
     lv_obj_t *value_label;
+    const char *suffix;
 } Ctx;
 
 static lv_color_t c(uint32_t argb)
@@ -193,28 +197,77 @@ static lv_obj_t *mk_row(SettingsUi *ui, lv_obj_t *parent)
     return row;
 }
 
+static int clamp_int_range(int v, int lo, int hi)
+{
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+static void set_slider_display(lv_obj_t *slider, lv_obj_t *label, int value,
+                               const char *suffix)
+{
+    if (slider) lv_slider_set_value(slider, value, LV_ANIM_OFF);
+    if (label) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%d%s", value, suffix ? suffix : "");
+        lv_label_set_text(label, buf);
+    }
+}
+
+static void sync_float_widgets(SettingsUi *ui)
+{
+    set_slider_display(ui->float_x_s, ui->float_x_l, ui->cfg.float_x, "%");
+    set_slider_display(ui->float_y_s, ui->float_y_l, ui->cfg.float_y, "%");
+    set_slider_display(ui->float_w_s, ui->float_w_l, ui->cfg.float_w, "%");
+    set_slider_display(ui->float_h_s, ui->float_h_l, ui->cfg.float_h, "%");
+}
+
 static void slider_cb(lv_event_t *e)
 {
     Ctx *ctx = lv_event_get_user_data(e);
     SettingsUi *ui = ctx->ui;
     int v = (int)lv_slider_get_value(lv_event_get_target_obj(e));
+    bool float_field = false;
     switch (ctx->field) {
         case F_HEIGHT: ui->cfg.height_pct = v; break;
         case F_MARGIN: ui->cfg.margin = v; break;
         case F_GAP: ui->cfg.gap = v; break;
         case F_RADIUS: ui->cfg.radius = v; break;
         case F_SPLIT_GAP: ui->cfg.split_gap = v; break;
-        case F_FLOAT_X: ui->cfg.float_x = v; break;
-        case F_FLOAT_Y: ui->cfg.float_y = v; break;
-        case F_FLOAT_W: ui->cfg.float_w = v; break;
-        case F_FLOAT_H: ui->cfg.float_h = v; break;
+        case F_FLOAT_X:
+            ui->cfg.float_x = clamp_int_range(v, 0, 70);
+            if (ui->cfg.float_x + ui->cfg.float_w > 100)
+                ui->cfg.float_w = 100 - ui->cfg.float_x;
+            float_field = true;
+            break;
+        case F_FLOAT_Y:
+            ui->cfg.float_y = clamp_int_range(v, 0, 80);
+            if (ui->cfg.float_y + ui->cfg.float_h > 100)
+                ui->cfg.float_h = 100 - ui->cfg.float_y;
+            float_field = true;
+            break;
+        case F_FLOAT_W:
+            ui->cfg.float_w = clamp_int_range(v, 30, 100);
+            if (ui->cfg.float_x + ui->cfg.float_w > 100)
+                ui->cfg.float_w = 100 - ui->cfg.float_x;
+            float_field = true;
+            break;
+        case F_FLOAT_H:
+            ui->cfg.float_h = clamp_int_range(v, 20, 70);
+            if (ui->cfg.float_y + ui->cfg.float_h > 100)
+                ui->cfg.float_h = 100 - ui->cfg.float_y;
+            float_field = true;
+            break;
         case F_FONT_SCALE: ui->cfg.font_scale = v; break;
         case F_CANDIDATE_H: ui->cfg.candidate_height = v; break;
         case F_ANIM_MS: ui->cfg.anim_ms = v; break;
     }
-    if (ctx->value_label) {
+    if (float_field) {
+        sync_float_widgets(ui);
+    } else if (ctx->value_label) {
         char buf[32];
-        snprintf(buf, sizeof(buf), "%d", v);
+        snprintf(buf, sizeof(buf), "%d%s", v, ctx->suffix ? ctx->suffix : "");
         lv_label_set_text(ctx->value_label, buf);
     }
     ui_mark_dirty(ui);
@@ -224,9 +277,10 @@ static void slider_cb(lv_event_t *e)
     }
 }
 
-static lv_obj_t *mk_slider_row(SettingsUi *ui, lv_obj_t *parent, const char *title,
-                               int field, int min, int max, int value,
-                               const char *suffix)
+static lv_obj_t *mk_slider_row_ex(SettingsUi *ui, lv_obj_t *parent,
+                                  const char *title, int field, int min, int max,
+                                  int value, const char *suffix,
+                                  lv_obj_t **out_label)
 {
     focus_new_row(ui);
     lv_obj_t *row = mk_row(ui, parent);
@@ -256,10 +310,20 @@ static lv_obj_t *mk_slider_row(SettingsUi *ui, lv_obj_t *parent, const char *tit
     ctx->ui = ui;
     ctx->field = field;
     ctx->value_label = vl;
+    ctx->suffix = suffix;
     lv_obj_add_event_cb(s, slider_cb, LV_EVENT_VALUE_CHANGED, ctx);
     lv_obj_add_event_cb(s, ctx_free, LV_EVENT_DELETE, ctx);
     group_add(ui, s);
+    if (out_label) *out_label = vl;
     return s;
+}
+
+static lv_obj_t *mk_slider_row(SettingsUi *ui, lv_obj_t *parent, const char *title,
+                               int field, int min, int max, int value,
+                               const char *suffix)
+{
+    return mk_slider_row_ex(ui, parent, title, field, min, max, value,
+                            suffix, NULL);
 }
 
 static void switch_cb(lv_event_t *e)
@@ -637,14 +701,18 @@ static void build_float_page(SettingsUi *ui, lv_obj_t *page)
     static const char *const modes[] = {"停靠底部", "悬浮"};
     mk_segment(ui, page, "显示模式", F_MODE, modes, 2, ui->cfg.mode);
 
-    mk_slider_row(ui, page, "悬浮水平位置", F_FLOAT_X, 0, 90,
-                  ui->cfg.float_x, "%");
-    mk_slider_row(ui, page, "悬浮垂直位置", F_FLOAT_Y, 0, 90,
-                  ui->cfg.float_y, "%");
-    mk_slider_row(ui, page, "悬浮宽度", F_FLOAT_W, 30, 100,
-                  ui->cfg.float_w, "%");
-    mk_slider_row(ui, page, "悬浮高度", F_FLOAT_H, 20, 70,
-                  ui->cfg.float_h, "%");
+    ui->float_x_s = mk_slider_row_ex(ui, page, "悬浮水平位置", F_FLOAT_X,
+                                     0, 70, ui->cfg.float_x, "%",
+                                     &ui->float_x_l);
+    ui->float_y_s = mk_slider_row_ex(ui, page, "悬浮垂直位置", F_FLOAT_Y,
+                                     0, 80, ui->cfg.float_y, "%",
+                                     &ui->float_y_l);
+    ui->float_w_s = mk_slider_row_ex(ui, page, "悬浮宽度", F_FLOAT_W,
+                                     30, 100, ui->cfg.float_w, "%",
+                                     &ui->float_w_l);
+    ui->float_h_s = mk_slider_row_ex(ui, page, "悬浮高度", F_FLOAT_H,
+                                     20, 70, ui->cfg.float_h, "%",
+                                     &ui->float_h_l);
 
     mk_label(page, "悬浮位置和大小会保存在配置文件里，下次启动继续生效。",
              font_sm(ui), ui->palette.text3);
@@ -694,11 +762,21 @@ static void restart_daemon_cb(lv_event_t *e)
 {
     (void)e;
     pid_t pid = fork();
+    if (pid < 0) return;
     if (pid == 0) {
-        execl("/bin/sh", "sh", "-c",
-              "systemctl --user restart armdeck-oskd.service", (char *)NULL);
-        _exit(127);
+        /* Double-fork so the short-lived shell is reparented to init and the
+         * GUI never accumulates zombie children. */
+        pid_t mid = fork();
+        if (mid == 0) {
+            execl("/bin/sh", "sh", "-c",
+                  "systemctl --user restart armdeck-oskd.service",
+                  (char *)NULL);
+            _exit(127);
+        }
+        _exit(mid < 0 ? 127 : 0);
     }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
 }
 
 static void license_open_cb(lv_event_t *e)
@@ -1092,23 +1170,7 @@ void ui_focus_activate(SettingsUi *ui)
 
 static void runtime_path(const char *suffix, char *out, size_t n)
 {
-    const char *runtime = getenv("XDG_RUNTIME_DIR");
-    const char *sid = getenv("XDG_SESSION_ID");
-    const char *wd = getenv("WAYLAND_DISPLAY");
-    char safe[96] = "default";
-    if (wd && *wd) {
-        size_t j = 0;
-        if (sid && *sid) {
-            for (const char *p = sid; *p && j + 1 < sizeof(safe); p++)
-                safe[j++] = (*p == '/' || *p == ' ') ? '_' : *p;
-            if (j + 1 < sizeof(safe)) safe[j++] = '-';
-        }
-        for (const char *p = wd; *p && j + 1 < sizeof(safe); p++)
-            safe[j++] = (*p == '/' || *p == ' ') ? '_' : *p;
-        safe[j] = 0;
-    }
-    snprintf(out, n, "%s/armdeck-osk/osk-%s.%s",
-             runtime && *runtime ? runtime : "/tmp", safe, suffix);
+    osk_rt_path(suffix, out, n);
 }
 
 static int connect_socket(const char *path)
@@ -1125,33 +1187,56 @@ static int connect_socket(const char *path)
     return fd;
 }
 
+typedef struct {
+    char path[700];
+    time_t mtime;
+} SockCandidate;
+
+static int sock_candidate_cmp(const void *a, const void *b)
+{
+    const SockCandidate *sa = a;
+    const SockCandidate *sb = b;
+    if (sa->mtime < sb->mtime) return 1;
+    if (sa->mtime > sb->mtime) return -1;
+    return 0;
+}
+
 static int find_socket(char *out, size_t n)
 {
     runtime_path("sock", out, n);
     int fd = connect_socket(out);
     if (fd >= 0) return fd;
 
-    const char *runtime = getenv("XDG_RUNTIME_DIR");
     char dir[600];
-    snprintf(dir, sizeof(dir), "%s/armdeck-osk",
-             runtime && *runtime ? runtime : "/tmp");
-    /* Fall back to the most recent socket in the runtime directory.  This
+    osk_rt_dir(dir, sizeof(dir));
+    /* Fall back to the most recent osk-*.sock in the runtime directory.  This
      * makes the GUI usable when launched outside the desktop session. */
-    char best[600] = "";
-    time_t best_mtime = 0;
-    for (int i = 0; i < 16; i++) {
+    DIR *d = opendir(dir);
+    if (!d) return -1;
+    SockCandidate cands[32];
+    int count = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL && count < (int)(sizeof(cands) / sizeof(cands[0]))) {
+        const char *name = de->d_name;
+        size_t len = strlen(name);
+        if (len <= 9 || strncmp(name, "osk-", 4) != 0 ||
+            strcmp(name + len - 5, ".sock") != 0)
+            continue;
         char path[700];
-        snprintf(path, sizeof(path), "%s/osk-%d.sock", dir, i);
+        snprintf(path, sizeof(path), "%s/%s", dir, name);
         struct stat st;
-        if (stat(path, &st) == 0 && st.st_mtime >= best_mtime) {
-            snprintf(best, sizeof(best), "%s", path);
-            best_mtime = st.st_mtime;
-        }
+        if (stat(path, &st) != 0 || !S_ISSOCK(st.st_mode)) continue;
+        snprintf(cands[count].path, sizeof(cands[count].path), "%s", path);
+        cands[count].mtime = st.st_mtime;
+        count++;
     }
-    if (best[0]) {
-        fd = connect_socket(best);
+    closedir(d);
+    if (count == 0) return -1;
+    qsort(cands, (size_t)count, sizeof(cands[0]), sock_candidate_cmp);
+    for (int i = 0; i < count; i++) {
+        fd = connect_socket(cands[i].path);
         if (fd >= 0) {
-            snprintf(out, n, "%s", best);
+            snprintf(out, n, "%s", cands[i].path);
             return fd;
         }
     }

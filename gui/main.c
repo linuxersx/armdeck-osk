@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include "ui.h"
 #include "backend.h"
+#include "osk_runtime.h"
 
 #include <SDL.h>
 #include <fontconfig/fontconfig.h>
@@ -131,29 +132,38 @@ static void *read_whole_file(const char *path, size_t *out_size)
     return data;
 }
 
-static char g_settings_flag[700];
+static char g_settings_flags[2][700];
+static int g_settings_flag_count;
 
-static void remove_settings_flag(void)
+static void remove_settings_flags(void)
 {
-    if (g_settings_flag[0]) unlink(g_settings_flag);
+    for (int i = 0; i < g_settings_flag_count; i++) {
+        if (g_settings_flags[i][0]) unlink(g_settings_flags[i]);
+    }
 }
 
-static void create_settings_flag(void)
+static void write_settings_flag(const char *path)
 {
-    const char *runtime = getenv("XDG_RUNTIME_DIR");
-    char dir[600];
-    snprintf(dir, sizeof(dir), "%s/armdeck-osk",
-             runtime && *runtime ? runtime : "/tmp");
-    mkdir(dir, 0700);
-    snprintf(g_settings_flag, sizeof(g_settings_flag), "%s/settings.active", dir);
-    int fd = open(g_settings_flag, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0600);
+    int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0600);
     if (fd >= 0) {
         char pid[32];
         int n = snprintf(pid, sizeof(pid), "%ld\n", (long)getpid());
         (void)write(fd, pid, (size_t)n);
         close(fd);
     }
-    atexit(remove_settings_flag);
+}
+
+static void create_settings_flag(void)
+{
+    osk_rt_ensure_dir();
+    osk_rt_path("settings.active", g_settings_flags[0],
+                sizeof(g_settings_flags[0]));
+    osk_rt_legacy_path("settings.active", g_settings_flags[1],
+                       sizeof(g_settings_flags[1]));
+    g_settings_flag_count = 2;
+    for (int i = 0; i < g_settings_flag_count; i++)
+        write_settings_flag(g_settings_flags[i]);
+    atexit(remove_settings_flags);
 }
 
 static void load_taiji_pad_swaps(bool *ab, bool *xy, bool *ps)
@@ -203,6 +213,7 @@ int main(int argc, char **argv)
         }
     }
 
+    osk_rt_ensure_wayland_display();
     memset(&g_ui, 0, sizeof(g_ui));
     create_settings_flag();
     ui_send_osk_command("hide");

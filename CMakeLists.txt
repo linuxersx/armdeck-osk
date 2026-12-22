@@ -1,5 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 project(armdeck-osk VERSION 1.0.0 LANGUAGES C)
+include(GNUInstallDirs)
+set(ARMDECK_BINDIR "${CMAKE_INSTALL_FULL_BINDIR}")
 
 set(ARMDECK_BUILD_NUMBER "" CACHE STRING "Build number suffix")
 if(NOT ARMDECK_BUILD_NUMBER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/BUILD_NUMBER")
@@ -79,12 +81,19 @@ target_compile_options(armdeck-osk PRIVATE -Wall -Wextra -Wno-unused-parameter)
 
 add_executable(armdeck-oskd src/supervisor.c)
 target_compile_options(armdeck-oskd PRIVATE -Wall -Wextra)
-install(TARGETS armdeck-oskd RUNTIME DESTINATION bin)
+target_compile_definitions(armdeck-oskd PRIVATE
+  ARMDECK_OSK_BIN_PATH="${ARMDECK_BINDIR}/armdeck-osk")
+install(TARGETS armdeck-oskd RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 add_executable(armdeck-osk-input src/input_daemon.c)
 target_compile_options(armdeck-osk-input PRIVATE -Wall -Wextra)
-install(TARGETS armdeck-osk armdeck-osk-input RUNTIME DESTINATION bin)
-install(FILES systemd/armdeck-oskd.service systemd/armdeck-osk-input.service
+install(TARGETS armdeck-osk armdeck-osk-input RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+configure_file(systemd/armdeck-oskd.service
+               "${CMAKE_CURRENT_BINARY_DIR}/systemd/armdeck-oskd.service" @ONLY)
+configure_file(systemd/armdeck-osk-input.service
+               "${CMAKE_CURRENT_BINARY_DIR}/systemd/armdeck-osk-input.service" @ONLY)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/systemd/armdeck-oskd.service"
+              "${CMAKE_CURRENT_BINARY_DIR}/systemd/armdeck-osk-input.service"
         DESTINATION lib/systemd/user)
 install(FILES udev/99-armdeck-osk-input.rules DESTINATION lib/udev/rules.d)
 install(FILES sway/armdeck-osk.conf DESTINATION share/armdeck-osk)
@@ -130,7 +139,7 @@ if(ARMDECK_BUILD_GUI)
   target_compile_options(armdeck-osk-settings PRIVATE -Wall -Wextra -Wno-unused-parameter)
   target_compile_definitions(armdeck-osk-settings PRIVATE
     ARMDECK_OSK_VERSION="${ARMDECK_VERSION}")
-  install(TARGETS armdeck-osk-settings RUNTIME DESTINATION bin)
+  install(TARGETS armdeck-osk-settings RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
   install(FILES gui/armdeck-osk-settings.desktop DESTINATION share/applications)
   install(FILES gui/armdeck-osk-settings.svg
           DESTINATION share/icons/hicolor/scalable/apps)
