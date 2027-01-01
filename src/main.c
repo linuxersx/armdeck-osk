@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #define _GNU_SOURCE
 #include "osk.h"
+#ifdef __linux__
+#include <malloc.h>
+#endif
 #include "osk_runtime.h"
 
 #include <ctype.h>
@@ -70,10 +73,10 @@ typedef struct {
      * while the layer surface and viewport use logical pixels = design/scale. */
     double view_scale;
     int logical_width, logical_height;
-    struct wl_buffer *buffers[2];
-    void *shm_data[2];
-    size_t shm_size[2];
-    bool buffer_busy[2];
+    struct wl_buffer *buffers[1];
+    void *shm_data[1];
+    size_t shm_size[1];
+    bool buffer_busy[1];
     int buffer_index;
     int buffer_width, buffer_height;
     int width, height;
@@ -239,6 +242,16 @@ static void set_rime_chinese_option(OskApp *app)
                          app->osk.lang == 1 && !app->osk.numeric);
 }
 
+/* Rime and its dictionary data cost several MB even when the keyboard is in
+ * English mode.  Load it only when Chinese input is actually requested. */
+static void ensure_rime(OskApp *app)
+{
+    if (!app || app->osk.rime_ready) return;
+    if (getenv("ARMDECK_OSK_DISABLE_RIME")) return;
+    app->osk.rime_ready = osk_rime_init(&app->osk.rime);
+    if (app->osk.rime_ready) set_rime_chinese_option(app);
+}
+
 static void set_numeric_mode(OskApp *app, int numeric)
 {
     numeric = numeric ? 1 : 0;
@@ -368,6 +381,7 @@ static void toggle_language(OskApp *app)
 {
     app->osk.lang = app->osk.lang ? 0 : 1;
     clear_composition_state(app, true);
+    if (app->osk.lang == 1) ensure_rime(app);
     set_rime_chinese_option(app);
     if (app->width > 0) osk_layout(&app->osk, app->width, app->height);
 }
@@ -384,6 +398,7 @@ static void toggle_symbols(OskApp *app)
 static void activate_key(OskApp *app, int index)
 {
     if (index < 0 || index >= app->osk.key_count) return;
+    if (app->osk.lang == 1) ensure_rime(app);
     OskKey *k = &app->osk.keys[index];
     char text[2] = {0};
     switch (k->action) {
@@ -1030,7 +1045,7 @@ static void apply_theme_command(OskApp *app, const char *args)
 
 static void destroy_buffers(OskApp *app)
 {
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 1; i++) {
         if (app->buffers[i]) { wl_buffer_destroy(app->buffers[i]); app->buffers[i] = NULL; }
         if (app->shm_data[i]) {
             munmap(app->shm_data[i], app->shm_size[i]);
@@ -1128,7 +1143,7 @@ static void ensure_surface(OskApp *app)
 static void buffer_release(void *data, struct wl_buffer *buffer)
 {
     OskApp *app = data;
-    for (int i = 0; i < 2; i++)
+    for (int i = 0; i < 1; i++)
         if (app->buffers[i] == buffer) app->buffer_busy[i] = false;
 }
 
@@ -1145,7 +1160,7 @@ static void create_buffer(OskApp *app)
         app->shm_size[0] == size)
         return;
     destroy_buffers(app);
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 1; i++) {
         int fd = memfd_create("armdeck-osk", MFD_CLOEXEC);
         if (fd < 0) { destroy_buffers(app); return; }
         if (ftruncate(fd, (off_t)size) != 0) { close(fd); destroy_buffers(app); return; }
@@ -1174,13 +1189,8 @@ static void create_buffer(OskApp *app)
 
 static int acquire_buffer(OskApp *app)
 {
-    for (int k = 0; k < 2; k++) {
-        int i = (app->buffer_index + k) % 2;
-        if (!app->buffer_busy[i]) return i;
-    }
-    /* Both buffers are still held by the compositor. Reusing the oldest one
-     * is still better than dropping the update. */
-    return app->buffer_index;
+    (void)app;
+    return 0;
 }
 
 static void present_buffer(OskApp *app, int idx)
@@ -1197,7 +1207,7 @@ static void present_buffer(OskApp *app, int idx)
     wl_surface_commit(app->surface);
     wl_display_flush(app->display);
     app->buffer_busy[idx] = true;
-    app->buffer_index = 1 - idx;
+    app->buffer_index = 0;
 }
 
 static void unmap_surface(OskApp *app)
@@ -1265,6 +1275,7 @@ static void show_keyboard(OskApp *app)
     bool was_visible = app->visible;
     reload_config(app, false);
     ensure_surface(app);
+    if (app->osk.lang == 1) ensure_rime(app);
     if (!was_visible) {
         clear_composition_state(app, true);
         set_rime_chinese_option(app);
@@ -1723,6 +1734,12 @@ static int create_socket(OskApp *app)
 
 int main(void)
 {
+#ifdef __linux__
+    /* Many short-lived GTK/Pango/audio threads would otherwise create one
+     * 64 MB malloc arena each; keep the arena count small to cut RSS/PSS. */
+    mallopt(M_ARENA_MAX, 2);
+#endif
+
     ensure_wayland_display();
     install_signal_handlers();
     OskApp *app = &g_app;
@@ -1739,11 +1756,11 @@ int main(void)
     osk_config_load(&g_cfg);
     config_mtime(&g_cfg_mtime);
     osk_apply_config(app, true);
-    if (!getenv("ARMDECK_OSK_DISABLE_RIME")) {
-        app->osk.rime_ready = osk_rime_init(&app->osk.rime);
-        if (app->osk.rime_ready) set_rime_chinese_option(app);
-    }
     if (getenv("ARMDECK_OSK_RIME_TEST")) {
+        if (!getenv("ARMDECK_OSK_DISABLE_RIME")) {
+            app->osk.rime_ready = osk_rime_init(&app->osk.rime);
+            if (app->osk.rime_ready) set_rime_chinese_option(app);
+        }
         fprintf(stderr, "rime_ready=%d\n", app->osk.rime_ready);
         if (app->osk.rime_ready) osk_rime_selftest(&app->osk.rime);
         if (app->osk.rime_ready) osk_rime_fini(&app->osk.rime);
